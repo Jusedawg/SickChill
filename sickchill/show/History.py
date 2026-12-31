@@ -1,23 +1,23 @@
 import re
 import urllib.parse
-from datetime import datetime, timedelta
+from datetime import timedelta
 from typing import TYPE_CHECKING
 
 import subliminal
 
 from sickchill import logger, settings
-from sickchill.helper.metaclasses import Singleton
+from sickchill.helper.network_timezones import sc_now
 from sickchill.providers.result_classes import SearchResult
 
 if TYPE_CHECKING:
-    from sickchill.tv import TVEpisode, TVShow
-    from sickchill.oldbeard.subtitles import Scores
     from sickchill.providers.GenericProvider import GenericProvider
+    from sickchill.show.subtitles import Scores
+    from sickchill.tv import TVEpisode, TVShow
 
+from sickchill.common import FAILED, SNATCHED, SUBTITLED, WANTED, Quality, Singleton
+from sickchill.db import DBConnection
 from sickchill.helper.common import remove_extension, try_int
 from sickchill.helper.exceptions import EpisodeNotFoundException
-from sickchill.oldbeard.common import FAILED, Quality, SNATCHED, SUBTITLED, WANTED
-from sickchill.oldbeard.db import DBConnection
 
 
 class History(object, metaclass=Singleton):
@@ -34,17 +34,21 @@ class History(object, metaclass=Singleton):
         Removes the selected history
         :param items: Contains the properties of the log entries to remove
         """
-        query = ""
-
+        clauses = []
         params = []
         for item in items:
-            if query:
-                query += " OR "
+            dates = item.get("dates") or []
+            if not dates:
+                continue
 
-            query += "(date IN (?) AND showid = ? AND season = ? AND episode = ?)"
-            params.extend([",".join(item["dates"]), item["show_id"], item["season"], item["episode"]])
+            placeholders = ",".join("?" for _ in dates)
+            clauses.append(f"(date IN ({placeholders}) AND showid = ? AND season = ? AND episode = ?)")
+            params.extend([*dates, item["show_id"], item["season"], item["episode"]])
 
-        self.db.action("DELETE FROM history WHERE " + query, params)
+        if not clauses:
+            return True
+
+        return self.db._write_succeeded(self.db.action("DELETE FROM history WHERE " + " OR ".join(clauses), params))
 
     def clear(self):
         """
@@ -53,7 +57,7 @@ class History(object, metaclass=Singleton):
         # noinspection SqlWithoutWhere
         self.db.action("DELETE FROM history")
 
-    def get(self, limit: int = 100, action: str = None):
+    def get(self, limit: int = 100, action: str | None = None):
         """
         :param limit: The maximum number of elements to return
         :param action: The type of action to filter in the history. Either 'downloaded' or 'snatched'. Anything else or
@@ -115,7 +119,7 @@ class History(object, metaclass=Singleton):
         """
         Remove all elements older than 30 days from the history
         """
-        back_thirty_days = (datetime.today() - timedelta(days=30)).strftime(self.date_format)
+        back_thirty_days = (sc_now() - timedelta(days=30)).strftime(self.date_format)
         self.db.action("DELETE FROM history WHERE date < ?", [back_thirty_days])
         if settings.USE_FAILED_DOWNLOADS:
             self.failed_db.action("DELETE FROM history WHERE date < ?", [back_thirty_days])
@@ -136,7 +140,7 @@ class History(object, metaclass=Singleton):
         # DataSource: sickchill.db
         return self.db.action(
             "INSERT INTO history (action, date, showid, season, episode, quality, resource, provider, version) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)",
-            [action, datetime.today().strftime(self.date_format), showid, season, episode, quality, resource, provider, version],
+            [action, sc_now().strftime(self.date_format), showid, season, episode, quality, resource, provider, version],
         )
 
     def log_snatch(self, result: SearchResult):
@@ -167,7 +171,7 @@ class History(object, metaclass=Singleton):
                 self.failed_db.action(
                     'INSERT INTO history (date, size, "release", provider, showid, season, episode, old_status) VALUES (?, ?, ?, ?, ?, ?, ?, ?)',
                     [
-                        datetime.today().strftime(self.date_format),
+                        sc_now().strftime(self.date_format),
                         result.size,
                         self.prepare_failed_name(result.name),
                         provider,
@@ -178,17 +182,28 @@ class History(object, metaclass=Singleton):
                     ],
                 )
 
-    def log_download(self, episode: "TVEpisode", filename: str, quality: int, group: str = None, version: int = -1):
+    def log_download(self, episode: "TVEpisode", filename: str, quality: int, group: str | None = None, version: int = -1):
         """
         Log history of download
 
-        :param episode: episode of show
+        :param episode: episode of show (root; related_episodes are logged too for multi-ep files)
         :param filename: file on disk where the download is
         :param quality: Quality of download
         :param group: Release group
         :param version: Version of file (defaults to -1)
         """
-        self._log_history_item(episode.status, episode.show.indexerid, episode.season, episode.episode, quality, filename, group or -1, version)
+        # Parity with log_snatch: one history row per episode sharing the file.
+        for cur_episode in [episode] + list(getattr(episode, "related_episodes", None) or []):
+            self._log_history_item(
+                cur_episode.status,
+                cur_episode.show.indexerid,
+                cur_episode.season,
+                cur_episode.episode,
+                quality,
+                filename,
+                group or -1,
+                version,
+            )
 
     def log_subtitle(self, show: int, season: int, episode: int, status: int, subtitle: subliminal.subtitle.Subtitle, scores: "Scores"):
         """
@@ -237,8 +252,8 @@ class History(object, metaclass=Singleton):
             logger.warning("Release not found in snatch history.")
         elif len(sql_results) > 1:
             logger.warning("Multiple logged snatches found for release")
-            num_sizes = len(set(x["size"] for x in sql_results))
-            providers = len(set(x["provider"] for x in sql_results))
+            num_sizes = len({x["size"] for x in sql_results})
+            providers = len({x["provider"] for x in sql_results})
             if num_sizes == 1:
                 logger.warning("However, they're all the same size. Continuing with found size.")
                 size = sql_results[0]["size"]
@@ -254,7 +269,7 @@ class History(object, metaclass=Singleton):
             size = sql_results[0]["size"]
             provider = sql_results[0]["provider"]
 
-        if not self.has_failed(release, size, provider):
+        if not self.has_failed(release):
             self.failed_db.action('INSERT INTO failed ("release", size, provider) VALUES (?, ?, ?)', [release, size, provider])
 
         self.remove_snatch(release, size, provider)
@@ -272,25 +287,38 @@ class History(object, metaclass=Singleton):
     def log_success(self, release):
         self.failed_db.action('DELETE FROM history WHERE "release" = ?', [self.prepare_failed_name(release)])
 
-    def has_failed(self, release: str, size: int, provider: str = "%"):
+    def has_failed(self, release: str):
         """
         Returns True if a release has previously failed.
 
-        If provider is given, return True only if the release is found
-        with that specific provider. Otherwise, return True if the release
-        is found with any provider.
+        Matches on the normalised release name only. Size is deliberately not compared:
+        search results built from the provider cache carry no size (-1), so a size
+        comparison missed releases that had already failed and they were snatched again.
 
-        :param release: Release name to record failure
-        :param size: Size of release
-        :param provider: Specific provider to search (defaults to all providers)
+        :param release: Release name to check
         :return: True if a release has previously failed.
         """
 
-        return bool(
-            self.failed_db.select_one(
-                'SELECT "release" FROM failed WHERE "release" = ? AND size = ? AND provider LIKE ? ', [self.prepare_failed_name(release), size, provider]
-            )
+        return bool(self.failed_db.select_one('SELECT "release" FROM failed WHERE "release" = ?', [self.prepare_failed_name(release)]))
+
+    def log_dead_url(self, url: str, name: str = "", provider: str = ""):
+        """Remember a download URL that did not return a file.
+
+        The release name is not written to ``failed``. Another URL of the same name stays eligible.
+        """
+        if not url or self.is_dead_url(url):
+            return
+
+        self.failed_db.action(
+            "INSERT INTO dead_urls (url, name, provider, date) VALUES (?, ?, ?, ?)",
+            [url, name or "", provider or "", sc_now().strftime(self.date_format)],
         )
+
+    def is_dead_url(self, url: str):
+        """True when this download URL has already failed to return a file."""
+        if not url:
+            return False
+        return bool(self.failed_db.select_one("SELECT url FROM dead_urls WHERE url = ?", [url]))
 
     def revert_episode(self, episode_object: "TVEpisode"):
         """Restore the episodes of a failed download to their original state"""

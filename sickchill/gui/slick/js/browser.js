@@ -63,14 +63,25 @@
             list = $('<ul>').appendTo(listContainer.appendTo(fileBrowserDialog));
             $.each(innerData, (i, entry) => {
                 /**
-                 * @param entry
-                 * @param entry.isFile
-                 * @param entry.isImage
-                 * @param entry.isAllowed
+                 @param entry
+                 @param entry.isFile
+                 @param entry.isImage
+                 @param entry.isAllowed
                  */
                 // noinspection OverlyComplexBooleanExpressionJS
-                if (entry.isFile && fileTypes) {
-                    const isAllowed = (entry.isAllowed || (fileTypes.includes('images') && entry.isImage));
+                if (entry.isFile && fileTypes && fileTypes.length > 0) {
+                    const ext = entry.name.split('.').pop().toLowerCase();
+
+                    const isZipRequested
+                        = fileTypes.includes('zip')
+                            || fileTypes.includes('archives');
+
+                    const isAllowed
+                        = entry.isAllowed
+                            || (fileTypes.includes('images') && entry.isImage)
+                            || (ext === 'zip' && isZipRequested)
+                            || fileTypes.includes(ext);
+
                     if (!isAllowed) {
                         return true;
                     }
@@ -210,26 +221,24 @@
             newOptions.field.val(path);
         }
 
-        callback = function (path, newOptions) {
-            newOptions.field.val(path);
+        callback = function (selectedPath, fieldOptions) {
+            fieldOptions.field.val(selectedPath);
 
             // Use a localStorage to remember for next time -- no ie6/7
-            if (hasLocalStorage && newOptions.key) {
-                localStorage['fileBrowser-' + newOptions.key] = path;
+            if (hasLocalStorage && fieldOptions.key) {
+                localStorage['fileBrowser-' + fieldOptions.key] = selectedPath;
             }
         };
 
         newOptions.field.addClass('fileBrowserField');
         if (newOptions.showBrowseButton) {
             // Append the browse button and give it a click behaviour
-            newOptions.field.after(
-                $('<input type="button" value="Browse&hellip;" class="btn btn-inline fileBrowser">').on('click', function () {
-                    const optionsWithInitialDirectory = $.extend({}, newOptions, {initialDirectory: newOptions.field.val() || (newOptions.key && path) || ''});
-                    $(this).nFileBrowser(callback, optionsWithInitialDirectory);
+            newOptions.field.after($('<input type="button" value="Browse&hellip;" class="btn btn-inline fileBrowser">').on('click', function () {
+                const optionsWithInitialDirectory = $.extend({}, newOptions, {initialDirectory: newOptions.field.val() || (newOptions.key && path) || ''});
+                $(this).nFileBrowser(callback, optionsWithInitialDirectory);
 
-                    return false;
-                }),
-            );
+                return false;
+            }));
         }
 
         return newOptions.field;

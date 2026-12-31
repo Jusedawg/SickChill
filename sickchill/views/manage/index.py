@@ -3,26 +3,153 @@ import ntpath
 import os
 import posixpath
 
-from sickchill import logger, settings
-from sickchill.helper import episode_num, try_int
-from sickchill.helper.exceptions import CantRefreshShowException, CantUpdateShowException
-from sickchill.oldbeard import db, subtitles as subtitle_module, ui
-from sickchill.oldbeard.common import Overview, Quality, SNATCHED
+from sickchill import db, logger, settings
+from sickchill.common import SNATCHED, Overview, Quality
+from sickchill.helper import episode_num, try_int, ui
+from sickchill.search.searchBacklog import quality_airdate_allowed
+from sickchill.show import subtitles as subtitle_module
 from sickchill.show.Show import Show
 from sickchill.views.common import PageTemplate
 from sickchill.views.home import Home, WebRoot
 from sickchill.views.routes import Route
 
 
+def show_qual_snatched(show):
+    """Preferred qualities for a show, used to decide whether snatched rows belong on the overview."""
+    return Quality.splitQuality(show.quality)[1]
+
+
+def collect_backlog_overview(shows, connection):
+    """Collect wanted and quality-backlog episodes for the overview, including paused shows.
+
+    Header totals count unpaused shows only. The page toggles decide whether quality
+    rows and paused shows are visible. Downloaded episodes below final quality stay
+    QUAL so the viewer can still show upgradeable episodes when missing-only is on.
+    """
+    show_counts = {}
+    show_categories = {}
+    show_sql_results = {}
+    rows_by_show = {current_show.indexerid: [] for current_show in shows}
+
+    show_ids = [current_show.indexerid for current_show in shows]
+    for chunk in db.iter_bind_chunks(show_ids):
+        placeholders = ",".join(["?"] * len(chunk))
+        for row in connection.select(
+            "SELECT showid, status, season, episode, name, airdate FROM tv_episodes WHERE tv_episodes.season IS NOT NULL "
+            f"AND tv_episodes.showid IN ({placeholders}) ORDER BY tv_episodes.showid, tv_episodes.season DESC, tv_episodes.episode DESC",
+            chunk,
+        ):
+            rows_by_show.setdefault(row["showid"], []).append(row)
+
+    for current_show in shows:
+        episode_counts = {
+            Overview.SKIPPED: 0,
+            Overview.WANTED: 0,
+            Overview.QUAL: 0,
+            Overview.GOOD: 0,
+            Overview.UNAIRED: 0,
+            Overview.SNATCHED: 0,
+            Overview.SNATCHED_PROPER: 0,
+            Overview.SNATCHED_BEST: 0,
+        }
+        episode_categories = {}
+
+        sql_results = rows_by_show.get(current_show.indexerid, [])
+
+        for result in sql_results:
+            cur_ep_cat = current_show.get_overview(result["status"])
+            if cur_ep_cat in (Overview.QUAL, Overview.SNATCHED, Overview.SNATCHED_PROPER, Overview.SNATCHED_BEST) and not quality_airdate_allowed(
+                result["airdate"]
+            ):
+                continue
+            if cur_ep_cat:
+                episode_categories["{ep}".format(ep=episode_num(result["season"], result["episode"]))] = cur_ep_cat
+                episode_counts[cur_ep_cat] += 1
+
+        show_counts[current_show.indexerid] = episode_counts
+        show_categories[current_show.indexerid] = episode_categories
+        show_sql_results[current_show.indexerid] = sql_results
+
+    total_wanted = total_qual = total_qual_snatched = 0
+    backlog_shows = sorted(
+        [
+            show
+            for show in shows
+            if (
+                show_counts[show.indexerid][Overview.QUAL]
+                or show_counts[show.indexerid][Overview.WANTED]
+                or (0, show_counts[show.indexerid][Overview.SNATCHED])[len(show_qual_snatched(show)) > 0]
+            )
+        ],
+        key=lambda show: show.sort_name,
+    )
+    for current_show in backlog_shows:
+        if current_show.paused:
+            continue
+        total_wanted += show_counts[current_show.indexerid][Overview.WANTED]
+        total_qual += show_counts[current_show.indexerid][Overview.QUAL]
+        if show_qual_snatched(current_show):
+            total_qual_snatched += show_counts[current_show.indexerid][Overview.SNATCHED]
+
+    return {
+        "show_counts": show_counts,
+        "show_categories": show_categories,
+        "show_sql_results": show_sql_results,
+        "backlog_shows": backlog_shows,
+        "total_wanted": total_wanted,
+        "total_qual": total_qual,
+        "total_qual_snatched": total_qual_snatched,
+    }
+
+
+def _select_limited(connection, query, limit):
+    if str(limit) == "0":
+        return connection.select(query)
+    return connection.select(query + " LIMIT ?", [limit])
+
+
+def _failed_download_rows(connection, limit):
+    """Failed release names, then dead download URLs, each clipped by the page limit."""
+    failed_rows = _select_limited(connection, "SELECT * FROM failed", limit)
+    if not connection.has_table("dead_urls"):
+        return failed_rows, []
+    return failed_rows, _select_limited(connection, "SELECT * FROM dead_urls", limit)
+
+
+def _clear_failed_downloads(connection, releases, urls):
+    for release in releases or []:
+        connection.action("DELETE FROM failed WHERE failed.release = ?", [release])
+    if not urls or not connection.has_table("dead_urls"):
+        return
+    for url in urls:
+        if url:
+            connection.action("DELETE FROM dead_urls WHERE url = ?", [url])
+
+
 @Route("/manage(/?.*)", name="manage:main")
 class Manage(Home, WebRoot):
+    """
+    Handle manage-section pages and actions.
+
+    This controller renders the mass update, episode status, missing subtitle,
+    backlog, mass edit, and failed downloads management views. It also handles
+    form submissions that queue show updates, refreshes, renames, subtitle
+    downloads, metadata actions, deletions, and bulk episode status changes.
+    """
+
     def __init__(self, backend, back2=None):
+        """
+        Initialize the manage controller.
+        """
         super().__init__(backend, back2)
         self.to_change_show = None
         self.to_change_eps = None
 
     def index(self):
-        t = PageTemplate(rh=self, filename="manage.mako")
+        """
+        Render the mass update landing page.
+        """
+        t = PageTemplate(rh=self, filename="manage.html")
         return t.render(
             title=_("Mass Update"),
             header=_("Mass Update"),
@@ -33,6 +160,13 @@ class Manage(Home, WebRoot):
 
     @staticmethod
     def showEpisodeStatuses(indexer_id, whichStatus):
+        """
+        Retrieve episode statuses for a given show and status filter.
+
+        :param indexer_id: The indexer ID of the show.
+        :param whichStatus: The status filter for episodes.
+        :return: JSON-formatted episode status data.
+        """
         status_list = [int(whichStatus)]
         if status_list[0] == SNATCHED:
             status_list = Quality.SNATCHED + Quality.SNATCHED_PROPER + Quality.SNATCHED_BEST
@@ -56,6 +190,13 @@ class Manage(Home, WebRoot):
         return json.dumps(result)
 
     def episodeStatuses(self):
+        """
+        Render the episode status overview page.
+
+        When a status is selected, this builds per-show episode counts for all
+        matching episodes. Without a selected status, it renders the selection
+        form only.
+        """
         which_status = self.get_query_argument("whichStatus", None)
         if which_status:
             status_list = [int(which_status)]
@@ -64,7 +205,7 @@ class Manage(Home, WebRoot):
         else:
             status_list = []
 
-        t = PageTemplate(rh=self, filename="manage_episodeStatuses.mako")
+        t = PageTemplate(rh=self, filename="manage_episodeStatuses.html")
 
         # if we have no status then this is as far as we need to go
         if not status_list:
@@ -113,9 +254,16 @@ class Manage(Home, WebRoot):
             action="episodeStatuses",
         )
 
-    # noinspection PyUnusedLocal
-    def changeEpisodeStatuses(self, oldStatus, newStatus, *args, **kwargs):
-        status_list = [int(oldStatus)]
+    def changeEpisodeStatuses(self):
+        """
+        Change selected episodes from one status to another.
+
+        Selected episodes are collected from submitted checkbox arguments. A
+        submitted `all` marker expands to all matching episodes for that show.
+        """
+        old_status = self.get_body_argument("oldStatus")
+        new_status = self.get_body_argument("newStatus")  # noqa F841
+        status_list = [int(old_status)]
         if status_list[0] == SNATCHED:
             status_list = Quality.SNATCHED + Quality.SNATCHED_PROPER + Quality.SNATCHED_BEST
 
@@ -124,11 +272,16 @@ class Manage(Home, WebRoot):
         self.to_change_eps = []
 
         # make a list of all shows and their associated args
-        for arg in kwargs:
-            indexer_id, what = arg.split("-")
+        for arg in self.request.body_arguments:
+            if "-" not in arg:
+                continue
+            try:
+                indexer_id, what = arg.split("-", 1)
+            except ValueError:
+                continue
 
             # we don't care about unchecked checkboxes
-            if kwargs[arg] != "on":
+            if self.get_body_argument(arg, default=None) != "on":
                 continue
 
             if indexer_id not in to_change:
@@ -156,6 +309,16 @@ class Manage(Home, WebRoot):
 
     @staticmethod
     def showSubtitleMissed(indexer_id, whichSubs):
+        """
+        Return missing-subtitle episode rows for a show.
+
+        Used by the missing subtitles management page to lazily expand a show
+        and fetch episodes that still need the requested subtitle language.
+
+        :param indexer_id: Show identifier.
+        :param whichSubs: Subtitle language code, or `all` for all wanted languages.
+        :return: JSON mapping seasons and episodes to episode names and subtitles.
+        """
         main_db_con = db.DBConnection()
         cur_show_results = main_db_con.select(
             "SELECT season, episode, name, subtitles FROM tv_episodes WHERE showid = ? {0} AND (status LIKE '%4' OR status LIKE '%6') and "
@@ -186,8 +349,14 @@ class Manage(Home, WebRoot):
         return json.dumps(result)
 
     def subtitleMissed(self):
-        which_subs = self.get_body_argument("whichSubs", None)
-        t = PageTemplate(rh=self, filename="manage_subtitleMissed.mako")
+        """
+        Render the missing subtitles management page.
+        When a subtitle language is selected, this builds per-show counts for
+        episodes missing that language. Without a selected language, it renders
+        the selection form only.
+        """
+        which_subs = self.get_query_argument("whichSubs", None)
+        t = PageTemplate(rh=self, filename="manage_subtitleMissed.html")
 
         if not which_subs:
             return t.render(
@@ -242,16 +411,25 @@ class Manage(Home, WebRoot):
             action="subtitleMissed",
         )
 
-    # noinspection PyUnusedLocal
-    def downloadSubtitleMissed(self, *args, **kwargs):
+    def downloadSubtitleMissed(self):
+        """
+        Queue subtitle downloads for selected missing-subtitle episodes.
+
+        Form fields are named ``{indexer_id}-{season}x{episode}`` (or ``…-all``) with value ``on``.
+        """
         to_download = {}
 
         # make a list of all shows and their associated args
-        for arg in kwargs:
-            indexer_id, what = arg.split("-")
+        for arg in self.request.body_arguments:
+            if "-" not in arg:
+                continue
+            try:
+                indexer_id, what = arg.split("-", 1)
+            except ValueError:
+                continue
 
             # we don't care about unchecked checkboxes
-            if kwargs[arg] != "on":
+            if self.get_body_argument(arg, default=None) != "on":
                 continue
 
             if indexer_id not in to_download:
@@ -280,6 +458,13 @@ class Manage(Home, WebRoot):
         return self.redirect("/manage/subtitleMissed/")
 
     def backlogShow(self):
+        """
+        Queue a show for backlog processing.
+        The target show is read from the `indexer_id` query argument.
+        :param args: Unused positional arguments.
+        :param kwargs: Keyword arguments mapping show identifiers to subtitle languages.
+        :return: None
+        """
         show = self.get_query_argument("indexer_id")
         show_object = Show.find(settings.show_list, show)
 
@@ -289,74 +474,21 @@ class Manage(Home, WebRoot):
         return self.redirect("/manage/backlogOverview/")
 
     def backlogOverview(self):
-        t = PageTemplate(rh=self, filename="manage_backlogOverview.mako")
+        """
+        Render the backlog overview page.
+        """
 
-        show_counts = {}
-        show_categories = {}
-        show_sql_results = {}
-
-        main_db_con = db.DBConnection()
-        for current_show in settings.show_list:
-            episode_counts = {
-                Overview.SKIPPED: 0,
-                Overview.WANTED: 0,
-                Overview.QUAL: 0,
-                Overview.GOOD: 0,
-                Overview.UNAIRED: 0,
-                Overview.SNATCHED: 0,
-                Overview.SNATCHED_PROPER: 0,
-                Overview.SNATCHED_BEST: 0,
-            }
-            episode_categories = {}
-
-            sql_results = main_db_con.select(
-                "SELECT status, season, episode, name, airdate FROM tv_episodes WHERE tv_episodes.season IS NOT NULL "
-                "AND tv_episodes.showid IN (SELECT tv_shows.indexer_id FROM tv_shows WHERE tv_shows.indexer_id = ? "
-                "AND paused = 0) ORDER BY tv_episodes.season DESC, tv_episodes.episode DESC",
-                [current_show.indexerid],
-            )
-
-            for result in sql_results:
-                curEpCat = current_show.get_overview(result["status"], backlog=settings.BACKLOG_MISSING_ONLY)
-                if curEpCat:
-                    episode_categories["{ep}".format(ep=episode_num(result["season"], result["episode"]))] = curEpCat
-                    episode_counts[curEpCat] += 1
-
-            show_counts[current_show.indexerid] = episode_counts
-            show_categories[current_show.indexerid] = episode_categories
-            show_sql_results[current_show.indexerid] = sql_results
-
-        def show_qual_snatched(show):
-            return Quality.splitQuality(show.quality)[1]
-
-        total_wanted = total_qual = total_qual_snatched = 0
-        backlog_shows = sorted(
-            [
-                x
-                for x in settings.show_list
-                if (
-                    show_counts[x.indexerid][Overview.QUAL]
-                    or show_counts[x.indexerid][Overview.WANTED]
-                    or (0, show_counts[x.indexerid][Overview.SNATCHED])[len(show_qual_snatched(x)) > 0]
-                )
-            ],
-            key=lambda x: x.sort_name,
-        )
-        for current_show in backlog_shows:
-            total_wanted += show_counts[current_show.indexerid][Overview.WANTED]
-            total_qual += show_counts[current_show.indexerid][Overview.QUAL]
-            if show_qual_snatched(current_show):
-                total_qual_snatched += show_counts[current_show.indexerid][Overview.SNATCHED]
-
+        t = PageTemplate(rh=self, filename="manage_backlogOverview.html")
+        overview = collect_backlog_overview(settings.show_list, db.DBConnection())
         return t.render(
-            show_counts=show_counts,
-            show_categories=show_categories,
-            total_qual=total_qual,
+            show_counts=overview["show_counts"],
+            show_categories=overview["show_categories"],
+            total_qual=overview["total_qual"],
             show_qual_snatched=show_qual_snatched,
-            total_wanted=total_wanted,
-            total_qual_snatched=total_qual_snatched,
-            backlog_shows=backlog_shows,
-            show_sql_results=show_sql_results,
+            total_wanted=overview["total_wanted"],
+            total_qual_snatched=overview["total_qual_snatched"],
+            backlog_shows=overview["backlog_shows"],
+            show_sql_results=overview["show_sql_results"],
             controller="manage",
             action="backlogOverview",
             title=_("Backlog Overview"),
@@ -366,6 +498,11 @@ class Manage(Home, WebRoot):
 
     @staticmethod
     def __gooey_path(name, method):
+        """
+        Wrapper around os.path and ntpath methods to handle both Windows and Unix paths.
+        The active OS path module is tried first, followed by Windows and POSIX
+        path handling. This helps handle paths created on different platforms.
+        """
         result = getattr(os.path, method)(name)
         if result == name or not result:
             result = getattr(ntpath, method)(name)
@@ -374,9 +511,13 @@ class Manage(Home, WebRoot):
 
         return result
 
-    # noinspection PyProtectedMember
     def massEdit(self):
-        t = PageTemplate(rh=self, filename="manage_massEdit.mako")
+        """
+        Render the mass edit page for shows.
+        Determines shared field values across selected shows so the form can
+        display common settings or leave mixed settings unset.
+        """
+        t = PageTemplate(rh=self, filename="manage_massEdit.html")
 
         edit = self.get_body_arguments("edit")
 
@@ -515,8 +656,11 @@ class Manage(Home, WebRoot):
             require_words_value=require_words_value,
         )
 
-    # noinspection PyProtectedMember, PyUnusedLocal
     def massEditSubmit(self):
+        """
+        Process mass edit form submission for shows.
+        Handles updating show settings based on form inputs and selected shows.
+        """
         paused = self.get_body_argument("paused", None)
         default_ep_status = self.get_body_argument("default_ep_status", None)
         anime = self.get_body_argument("anime", None)
@@ -628,6 +772,10 @@ class Manage(Home, WebRoot):
         return self.redirect("/manage/")
 
     def massUpdate(self):
+        """
+        Process mass update actions for shows.
+        Handles refreshing, updating, renaming, subtitle management, deletion, removal, and metadata updates for selected shows.
+        """
         update = self.get_body_arguments("update")
         refresh = self.get_body_arguments("refresh")
         rename = self.get_body_arguments("rename")
@@ -652,29 +800,33 @@ class Manage(Home, WebRoot):
                 continue
 
             if curShowID in delete:
-                Show.delete(show_object, True)
+                error, show = show_object.delete(remove_files=True)
+                if error:
+                    errors.append(_("Unable to delete show {show_name}: {error}").format(show_name=show_object.name, error=error))
                 # don't do anything else if it's being deleted
                 continue
 
             if curShowID in remove:
-                Show.delete(show_object)
+                error, show = show_object.delete(remove_files=False)
+                if error:
+                    errors.append(_("Unable to remove show {show_name}: {error}").format(show_name=show_object.name, error=error))
                 # don't do anything else if it's being removed
                 continue
 
             if curShowID in update:
-                try:
-                    Show.update(show_object, True)
+                error, show = show_object.update(force=True)
+                if error:
+                    errors.append(_("Unable to update show {show_name}: {error}").format(show_name=show_object.name, error=error))
+                else:
                     updates.append(show_object.name)
-                except CantUpdateShowException as error:
-                    errors.append(_("Unable to update show: {exception_format}").format(exception_format=error))
 
             # don't bother refreshing shows that were updated anyway
             if curShowID in refresh and curShowID not in update:
-                try:
-                    Show.refresh(show_object, force=True)
-                    refreshes.append(show_object.name)
-                except CantRefreshShowException as error:
+                error, show = show_object.refresh(force=True)
+                if error:
                     errors.append(_("Unable to refresh show {show_name}: {exception_format}").format(show_name=show_object.name, exception_format=error))
+                else:
+                    refreshes.append(show_object.name)
 
             if curShowID in rename:
                 settings.showQueueScheduler.action.rename_show_episodes(show_object)
@@ -718,26 +870,28 @@ class Manage(Home, WebRoot):
         return self.redirect("/manage/")
 
     def failedDownloads(self):
+        """
+        Handle failed downloads management.
+        Processes removal of failed downloads and dead links, then redirects to the failed downloads page.
+        """
         remove = self.get_body_arguments("remove[]")
-        limit = self.get_argument("limit", "100")
+        remove_dead = self.get_body_arguments("removeDead[]")
+        # Prefer query limit when present; otherwise body; finally default 100
+        limit = self.get_query_argument("limit", default=None) or self.get_body_argument("limit", default="100")
         failed_db_con = db.DBConnection("failed.db")
 
-        if limit == "0":
-            sql_results = failed_db_con.select("SELECT * FROM failed")
-        else:
-            sql_results = failed_db_con.select("SELECT * FROM failed LIMIT ?", [limit])
-
-        for release in remove:
-            failed_db_con.action("DELETE FROM failed WHERE failed.release = ?", [release])
-
-        if remove:
+        if remove or remove_dead:
+            _clear_failed_downloads(failed_db_con, remove, remove_dead)
             return self.redirect("/manage/failedDownloads/")
 
-        t = PageTemplate(rh=self, filename="manage_failedDownloads.mako")
+        failed_results, dead_results = _failed_download_rows(failed_db_con, limit)
+
+        t = PageTemplate(rh=self, filename="manage_failedDownloads.html")
 
         return t.render(
             limit=limit,
-            failedResults=sql_results,
+            failedResults=failed_results,
+            deadUrls=dead_results,
             title=_("Failed Downloads"),
             header=_("Failed Downloads"),
             topmenu="manage",

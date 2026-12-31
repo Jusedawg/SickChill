@@ -7,35 +7,20 @@ import stat
 import threading
 import time
 import traceback
+from concurrent.futures import ThreadPoolExecutor, TimeoutError as FuturesTimeoutError
 from pathlib import Path
 from sqlite3 import OperationalError
 from typing import Union
 from weakref import WeakKeyDictionary
 from xml.etree import ElementTree
 
-import imdb
-from imdb import Cinemagoer
-from unidecode import unidecode
-from urllib3.exceptions import MaxRetryError, NewConnectionError
+from text_unidecode import unidecode
 
 import sickchill
-import sickchill.oldbeard.providers
-import sickchill.oldbeard.scene_numbering
-from sickchill import logger, settings
-from sickchill.helper.common import dateTimeFormat, episode_num, is_media_file, remove_extension, replace_extension, sanitize_filename, try_int
-from sickchill.helper.exceptions import (
-    EpisodeDeletedException,
-    EpisodeNotFoundException,
-    MultipleEpisodesInDatabaseException,
-    MultipleShowObjectsException,
-    MultipleShowsInDatabaseException,
-    NoNFOException,
-    ShowDirectoryNotFoundException,
-    ShowNotFoundException,
-)
-from sickchill.oldbeard import db, helpers, network_timezones, notifiers, postProcessor, subtitles
-from sickchill.oldbeard.blackandwhitelist import BlackAndWhiteList
-from sickchill.oldbeard.common import (
+import sickchill.providers
+import sickchill.show.scene_numbering
+from sickchill import db, logger, notifiers, settings
+from sickchill.common import (
     ARCHIVED,
     DOWNLOADED,
     FAILED,
@@ -45,21 +30,42 @@ from sickchill.oldbeard.common import (
     NAMING_LIMITED_EXTEND,
     NAMING_LIMITED_EXTEND_E_PREFIXED,
     NAMING_SEPARATED_REPEAT,
-    Overview,
-    Quality,
     SKIPPED,
     SNATCHED,
+    SNATCHED_BEST,
     SNATCHED_PROPER,
-    statusStrings,
     UNAIRED,
     UNKNOWN,
     WANTED,
+    Overview,
+    Quality,
+    statusStrings,
+    uses_absolute_numbering,
 )
-from sickchill.oldbeard.name_parser.parser import InvalidNameException, InvalidShowException, NameParser
+from sickchill.helper import helpers, network_timezones
+from sickchill.helper.common import dateTimeFormat, episode_num, is_media_file, remove_extension, replace_extension, sanitize_filename, try_int
+from sickchill.helper.exceptions import (
+    CantRefreshShowException,
+    CantRemoveShowException,
+    CantUpdateShowException,
+    EpisodeDeletedException,
+    EpisodeNotFoundException,
+    MultipleEpisodesInDatabaseException,
+    MultipleShowObjectsException,
+    MultipleShowsInDatabaseException,
+    NoNFOException,
+    ShowDirectoryNotFoundException,
+    ShowNotFoundException,
+)
+from sickchill.helper.network_timezones import sc_now, sc_today
+from sickchill.process import postProcessor
+from sickchill.process.name_parser.parser import InvalidNameException, InvalidShowException, NameParser, name_parser_cache
+from sickchill.show import subtitles
+from sickchill.show.blackandwhitelist import BlackAndWhiteList
 from sickchill.show.Show import Show
 
 try:
-    from send2trash import send2trash  # noqa
+    from send2trash import send2trash
 except ModuleNotFoundError:
 
     def send2trash(path):
@@ -67,6 +73,13 @@ except ModuleNotFoundError:
             os.remove(path)
         elif os.path.isdir(path):
             shutil.rmtree(path)
+
+
+# want_episode(known_status=STATUS_NOT_IN_DB) means the tv_episodes row is absent.
+STATUS_NOT_IN_DB = object()
+# ShowQueue waits on this call during add/update. Bound the wait so a hung TMDB
+# request cannot stall later refreshes, renames, or removals.
+_TMDB_RATING_TIMEOUT = 25
 
 
 class DirtySetter(object):
@@ -85,6 +98,9 @@ class DirtySetter(object):
     def __set__(self, instance, value):
         if value != self.data.get(instance):
             instance.dirty = True
+            # Episodes record a generation so a batch write can see edits made after its snapshot.
+            if hasattr(instance, "_mutation"):
+                instance._mutation += 1
 
         self.data[instance] = value
 
@@ -103,12 +119,13 @@ class TVShow(object):
     season_folders = DirtySetter(int(settings.SEASON_FOLDERS_DEFAULT))
     status = DirtySetter("Unknown")
     airs = DirtySetter("")
-    # noinspection SpellCheckingInspection
     startyear = DirtySetter(0)
     paused = DirtySetter(0)
     subtitles = DirtySetter(int(settings.SUBTITLES_DEFAULT))
     subtitles_sc_metadata = DirtySetter(0)
     dvdorder = DirtySetter(0)
+    # V4 episode list path segment: default, dvd, absolute, or platform type slug from TVDB
+    seasons_order = DirtySetter("default")
     lang = DirtySetter("en")
     last_update_indexer = DirtySetter(1)
     rls_ignore_words = DirtySetter("")
@@ -116,12 +133,16 @@ class TVShow(object):
     rls_prefer_words = DirtySetter("")
     default_ep_status = DirtySetter(SKIPPED)
     custom_name = DirtySetter("")
+    show_size = DirtySetter(0)
 
-    def __init__(self, indexer, indexerid: int, lang=""):
+    def __init__(self, indexer, indexerid: int, lang="", db_row=None, imdb_row=None, next_airdate=None):
         self.dirty = True
 
         self.lock = threading.Lock()
         self.episodes = {}
+        self._episodes_loaded = False
+        self._episodes_generation = 0
+        self._episodes_load_lock = threading.Lock()
         self.next_airdate = ""
         self.release_groups = None
         self.indexer = indexer
@@ -134,11 +155,23 @@ class TVShow(object):
         self._sports = 0
         self._air_by_date = 0
 
+        for show in list(settings.show_list):
+            if show.indexerid == indexerid:
+                logger.warning(f"Found and removing ghost show object for {indexerid} from settings.show_list")
+                settings.show_list.remove(show)
+                show.flush_episodes()
+                break
+
         other_show = Show.find(settings.show_list, self.indexerid)
         if other_show is not None:
             raise MultipleShowObjectsException("Can't create a show if it already exists")
 
-        self.load_from_db()
+        if db_row is None and imdb_row is None:
+            self.load_from_db()
+        else:
+            self.load_from_db(db_row=db_row, imdb_row=imdb_row)
+        if next_airdate is not None:
+            self.next_airdate = next_airdate
 
     def __refresh_if_changed(self, attribute: str, value) -> None:
         existing = getattr(self, f"_{attribute}")
@@ -148,12 +181,8 @@ class TVShow(object):
             setattr(self, f"_{attribute}", value)
             self.dirty = True
             """
-            TODO: move refresh, update, pause, etc logic here from Show
-            It is incredibly inefficient to send just the indexerid
-            and then have to iterate over the whole show list to
-            find the show object so we can do an action on it.
-            This makes every refresh use a ton more cpu cycles for example,
-            and the larger their show list is the worse it gets
+            Refresh, update, delete, and pause logic moved here from Show.
+            Show still exists for key validation, but above logic is now here.
             Also, having all of the logic that only acts on one class
             within the class itself makes it easier to find what methods exist.
             """
@@ -178,7 +207,11 @@ class TVShow(object):
 
     @anime.setter
     def anime(self, value: int) -> None:
+        previous = self._anime
         self.__refresh_if_changed("anime", value)
+        # Searches parse without a show object, so the mode is not always in the cache key.
+        if previous != self._anime:
+            name_parser_cache.drop_show(self.indexer, self.indexerid)
 
     @property
     def is_sports(self) -> bool:
@@ -214,11 +247,41 @@ class TVShow(object):
 
     @property
     def network_logo_name(self):
-        return unidecode(self.network).lower()
+        # Match sc_network_timezones collectors: unidecode + replace /\: so the
+        # filename is valid on disk. Empty after folding (Cyrillic/Hebrew names)
+        # uses the same fallback as a missing network.
+        stem = unidecode(self.network or "").lower().strip()
+        stem = re.sub(r"[/\\:]+", " ", stem)
+        stem = re.sub(r"\s+", " ", stem).strip()
+        return stem or "nonetwork"
 
     @property
     def sort_name(self):
         return helpers.sortable_name(self.name)
+
+    @property
+    def resolved_seasons_order(self) -> str:
+        """V4 episode-list season type slug for this show."""
+        order = (self.seasons_order or "").strip().lower()
+        if order:
+            return order
+        return "dvd" if self.dvdorder else "default"
+
+    def apply_seasons_order(self, order: str | None) -> bool:
+        """
+        Set seasons_order and keep dvdorder in sync for legacy paths.
+        Returns True if the value changed.
+        """
+        new_order = (order or "default").strip().lower() or "default"
+        # TVDB "official" is aired order; store as default (path slug used for episodes)
+        if new_order == "official":
+            new_order = "default"
+        previous = self.resolved_seasons_order
+        if previous == "official":
+            previous = "default"
+        self.seasons_order = new_order
+        self.dvdorder = 1 if new_order == "dvd" else 0
+        return previous != new_order
 
     @property
     def idxr(self):
@@ -230,7 +293,7 @@ class TVShow(object):
 
     @property
     def network_image_url(self):
-        return f"images/network/{unidecode(self.network or 'nonetwork').lower()}.png"
+        return f"images/network/{self.network_logo_name}.png"
 
     def show_image_url(self, which):
         return settings.IMAGE_CACHE.image_url(self.indexerid, which)
@@ -245,10 +308,10 @@ class TVShow(object):
 
     @location.setter
     def location(self, new_location):
-        logger.debug(f"Setter sets location to {new_location}")
         # Don't validate dir if user wants to add shows without creating a dir
         if settings.ADD_SHOWS_WO_DIR or os.path.isdir(new_location):
             if self._location != new_location:
+                logger.debug(f"Setter sets Show location to {new_location}")
                 self.dirty = True
             self._location = new_location
         else:
@@ -259,54 +322,245 @@ class TVShow(object):
         return self._location
 
     def flush_episodes(self):
-        for current_season in self.episodes:
-            self.episodes[current_season].clear()
+        # The cache clear and the generation bump are one step. A scan that already
+        # started cannot mark this cache complete after the bump.
+        with self._episodes_load_lock:
+            for current_season in self.episodes:
+                self.episodes[current_season].clear()
 
-        self.episodes.clear()
+            self.episodes.clear()
+            self._episodes_generation += 1
+            self._episodes_loaded = False
+
+    def refresh(self, force: bool = False, front: bool = False) -> tuple[Union[str, None], "TVShow"]:
+        """
+        Refresh this show.
+        :param force: Force update
+        :param front: Prefer USER priority so UI-triggered refreshes run next
+        :return: A tuple: an error message if not refreshed, the show self object
+        """
+
+        try:
+            settings.showQueueScheduler.action.refresh_show(self, force, front=front)
+            return None, self
+
+        except CantRefreshShowException as exception:
+            return str(exception), self
+
+        except Exception as error:
+            return str(error), self
+
+    def update_tba_names(self) -> int:
+        """
+        Replace exact episode name "TBA" using the same V4 episode pull as a normal update.
+
+        Finds library episodes named TBA with airdate on or before today+7 days, then
+        re-fetches the show's episode list via the V4 indexer (translated titles +
+        ``seasons_order`` season type) and applies non-TBA titles / related packet fields
+        only for those rows. An episode that has already aired and is still UNAIRED or
+        UNKNOWN is moved to the show default (or Skipped when older than SHOW_SKIP_OLDER),
+        the same rule a non-force indexer load uses. Does not delete episodes or use the show queue.
+
+        :return: Number of episodes updated
+        """
+        horizon = sc_today() + datetime.timedelta(days=7)
+        horizon_ordinal = horizon.toordinal()
+
+        main_db_con = db.DBConnection()
+        tba_rows = main_db_con.select(
+            "SELECT season, episode FROM tv_episodes WHERE showid = ? AND name = ? AND airdate IS NOT NULL AND airdate > 1 AND airdate <= ?",
+            [self.indexerid, "TBA", horizon_ordinal],
+        )
+
+        if not tba_rows:
+            logger.info(f"No TBA episode names in airdate window for {self.name}")
+            return 0
+
+        tba_set = {(int(row["season"]), int(row["episode"])) for row in tba_rows}
+        logger.debug(
+            f"TBA refresh for {self.name}: {len(tba_set)} candidate(s) with airdate on or before {horizon} "
+            f"(V4 list, seasons_order={getattr(self, 'resolved_seasons_order', None) or 'default'})"
+        )
+
+        # One bulk V4 episode list (language + seasons_order), same path as force update
+        try:
+            self.idxr.clear_episode_cache(self.indexerid)
+        except Exception as error:
+            logger.debug(f"clear_episode_cache failed for {self.indexerid} during TBA refresh: {error}")
+
+        try:
+            indexer_eps = self.idxr.episodes(self) or []
+        except Exception as error:
+            logger.warning(f"TVDB episode list failed during TBA refresh for {self.name}: {error}")
+            return 0
+
+        tvdb_by_ep = {}
+        for ep in indexer_eps:
+            if not isinstance(ep, dict):
+                continue
+            try:
+                s = int(ep.get("airedSeason"))
+                e = int(ep.get("airedEpisodeNumber"))
+            except (TypeError, ValueError):
+                continue
+            name = (ep.get("episodeName") or "").strip()
+            if e is not None and name and name != "TBA":
+                tvdb_by_ep[(s, e)] = ep
+
+        updated_count = 0
+        skipped_still_tba = 0
+        sql_l = []
+
+        for s, e in sorted(tba_set):
+            packet = tvdb_by_ep.get((s, e))
+            if not packet:
+                skipped_still_tba += 1
+                logger.debug(f"Still TBA / missing on TVDB: {self.name} {episode_num(s, e)}")
+                continue
+
+            try:
+                ep_obj = self.get_episode(s, e)
+            except Exception as error:
+                logger.debug(f"Failed to load episode {self.name} {episode_num(s, e)}: {error}")
+                continue
+
+            if not ep_obj or ep_obj.name != "TBA":
+                continue
+
+            try:
+                with ep_obj.lock:
+                    if ep_obj.name != "TBA":
+                        continue
+                    old_name = ep_obj.name
+                    changed_fields = ep_obj.apply_tba_indexer_packet(packet)
+                    # Name/airdate can land while status is still the future UNAIRED set at add time.
+                    if TVEpisode._promote_aired_unaired_status(ep_obj, force_all=False):
+                        changed_fields.append("status")
+                    if not changed_fields:
+                        continue
+                    sql = ep_obj.get_sql()
+                    if sql:
+                        sql_l.append(sql)
+                    else:
+                        ep_obj.save_to_db()
+                    updated_count += 1
+                    extra = [f for f in changed_fields if f != "name"]
+                    if extra:
+                        logger.debug(
+                            f"Updated TBA episode {self.name} {episode_num(s, e)}: name {old_name!r} -> {ep_obj.name!r}; also set {', '.join(extra)} (TVDB)"
+                        )
+                    else:
+                        logger.debug(f"Updated TBA episode {self.name} {episode_num(s, e)}: name {old_name!r} -> {ep_obj.name!r} (TVDB)")
+            except Exception as error:
+                logger.debug(f"Failed to update TBA data for {self.name} {episode_num(s, e)}: {error}")
+
+        if sql_l:
+            main_db_con.mass_action(sql_l)
+
+        logger.info(f"Updated {updated_count} TBA episode(s) for {self.name} (still TBA on TVDB: {skipped_still_tba})")
+        return updated_count
+
+    def update(self, force: bool = False, front: bool = False) -> tuple[Union[str, None], "TVShow"]:
+        """
+        Update this show from indexer.
+        Returns (error_message or None, self) to maintain consistent API.
+        :param front: Prefer USER priority so UI-triggered updates run next
+        """
+        try:
+            settings.showQueueScheduler.action.update_show(self, force, front=front)
+            return None, self
+
+        except CantUpdateShowException as exception:
+            return str(exception), self
+
+        except Exception as error:
+            return str(error), self
+
+    def delete(self, remove_files: bool = False) -> tuple[Union[str, None], "TVShow"]:
+        """
+        Delete this show.
+        Returns (error_message or None, self) to maintain consistent API.
+        """
+        try:
+            settings.showQueueScheduler.action.remove_show(self, remove_files)
+            return None, self
+
+        except CantRemoveShowException as exception:
+            return str(exception), self
+
+        except Exception as error:
+            return str(error), self
+
+    def pause(self, pause: Union[bool, None] = None) -> tuple[Union[str, None], "TVShow"]:
+        """
+        Pause or unpause this show.
+        Returns (error_message or None, self) to maintain consistent API.
+        """
+        old_paused = self.paused
+        try:
+            if pause is None:
+                self.paused = not self.paused
+            else:
+                self.paused = pause
+
+            self.save_to_db()
+            return None, self
+
+        except Exception as error:
+            self.paused = old_paused
+            return str(error), self
 
     def get_all_episodes(self, season=None, has_location=False):
         # detect multi-episodes
-        sql_selection = "SELECT season, episode, "
-        sql_selection += "(SELECT COUNT (*) FROM tv_episodes WHERE showid = tve.showid "
-        sql_selection += "AND season = tve.season AND location != '' AND location = tve.location "
-        sql_selection += "AND episode != tve.episode) AS share_location "
-        sql_selection += f"FROM tv_episodes tve WHERE showid = {self.indexerid} "
+        params = [self.indexerid]
+        sql_selection = "SELECT season, episode, location FROM tv_episodes WHERE showid = ?"
 
         if season is not None:
-            sql_selection += f"AND season = {season} "
+            sql_selection += " AND season = ?"
+            params.append(season)
 
         if has_location:
-            sql_selection += "AND location != '' "
+            sql_selection += " AND location != ''"
 
         # need ORDER episode ASC to rename multi-episodes in order S01E01-02
-        sql_selection += "ORDER BY season ASC, episode ASC "
+        sql_selection += " ORDER BY season ASC, episode ASC"
 
         main_db_con = db.DBConnection()
-        results = main_db_con.select(sql_selection)
+        results = main_db_con.select(sql_selection, params)
 
+        episodes_by_location = {}
+        for cur_result in results:
+            location = cur_result["location"]
+            if location:
+                episodes_by_location.setdefault((int(cur_result["season"]), os.path.normpath(location)), []).append(int(cur_result["episode"]))
+
+        episode_rows = self.episode_rows_by_season_episode()
         ep_list = []
         for cur_result in results:
-            cur_ep = self.get_episode(cur_result["season"], cur_result["episode"])
+            season_number = int(cur_result["season"])
+            episode_number = int(cur_result["episode"])
+            cur_ep = self.get_episode(season_number, episode_number, db_row=episode_rows.get((season_number, episode_number)))
             if not cur_ep:
                 continue
 
             cur_ep.related_episodes = []
             if cur_ep.location:
-                # if there is a location, check if it's a multi-episode and put them in related_episodes
-                if cur_result["share_location"] > 0:
-                    related_eps_result = main_db_con.select(
-                        "SELECT season, episode FROM tv_episodes WHERE showid = ? AND season = ? AND location = ? AND episode != ? ORDER BY episode",
-                        [self.indexerid, cur_ep.season, cur_ep.location, cur_ep.episode],
-                    )
-                    for cur_related_ep in related_eps_result:
-                        related_ep = self.get_episode(cur_related_ep["season"], cur_related_ep["episode"])
+                related_episodes = episodes_by_location.get((cur_ep.season, os.path.normpath(cur_ep.location)), [])
+                if len(related_episodes) > 1:
+                    # if there is a location, check if it's a multi-episode and put them in related_episodes
+                    for related_episode in related_episodes:
+                        if related_episode == cur_ep.episode:
+                            continue
+                        related_ep = self.get_episode(cur_ep.season, related_episode, db_row=episode_rows.get((cur_ep.season, related_episode)))
                         if related_ep and related_ep not in cur_ep.related_episodes:
                             cur_ep.related_episodes.append(related_ep)
             ep_list.append(cur_ep)
 
         return ep_list
 
-    def get_episode(self, season=None, episode=None, ep_file=None, nfo_create=False, absolute_number=None) -> Union["TVEpisode", None]:
+    def get_episode(
+        self, season=None, episode=None, ep_file=None, nfo_create=False, absolute_number=None, allow_indexer: bool = True, db_row=None
+    ) -> Union["TVEpisode", None]:
         season = try_int(season, None)
         episode = try_int(episode, None)
         absolute_number = try_int(absolute_number, None)
@@ -340,26 +594,28 @@ class TVShow(object):
                 return None
 
             if ep_file:
-                ep = TVEpisode(self, season, episode, ep_file)
+                ep = TVEpisode(self, season, episode, ep_file, allow_indexer=allow_indexer, db_row=db_row)
             else:
-                ep = TVEpisode(self, season, episode)
+                ep = TVEpisode(self, season, episode, allow_indexer=allow_indexer, db_row=db_row)
 
             if ep:
                 self.episodes[season][episode] = ep
 
         return self.episodes[season][episode]
 
-    def should_update(self, update_date=datetime.date.today()):
+    def should_update(self, update_date=None):
         """
         Check current show last and next episode air date
         Decide if we should update Ended status
         """
+        if update_date is None:
+            update_date = sc_today()
 
         # if show is not 'Ended' always update (status 'Continuing')
         if self.status == "Continuing":
             return True
 
-        graceperiod = datetime.timedelta(days=30)
+        grace_period = datetime.timedelta(days=30)
 
         last_airdate = datetime.date.min
 
@@ -371,7 +627,7 @@ class TVShow(object):
 
         if sql_result and sql_result[0]["last_aired"] != 0:
             last_airdate = datetime.date.fromordinal(sql_result[0]["last_aired"])
-            if (update_date - graceperiod) <= last_airdate <= (update_date + graceperiod):
+            if (update_date - grace_period) <= last_airdate <= (update_date + grace_period):
                 return True
 
         # get next unaired episode and compare against grace period
@@ -381,16 +637,13 @@ class TVShow(object):
 
         if sql_result and sql_result[0]["airing_next"] != 0:
             next_airdate = datetime.date.fromordinal(sql_result[0]["airing_next"])
-            if next_airdate <= (update_date + graceperiod):
+            if next_airdate <= (update_date + grace_period):
                 return True
 
         last_update_indexer = datetime.date.fromordinal(self.last_update_indexer)
 
         # Check between 30 and 450 days
-        if (update_date - last_airdate) < datetime.timedelta(days=450) and (update_date - last_update_indexer) > datetime.timedelta(days=30):
-            return True
-
-        return False
+        return bool(update_date - last_airdate < datetime.timedelta(days=450) and update_date - last_update_indexer > datetime.timedelta(days=30))
 
     def write_show_nfo(self):
         result = False
@@ -405,12 +658,15 @@ class TVShow(object):
 
         return result
 
-    def write_metadata(self, show_only=False):
+    def write_metadata(self, show_only=False, fetch_images=True):
         if not os.path.isdir(self._location):
             logger.info(f"{self.indexerid}: Show dir doesn't exist, skipping NFO generation")
             return
 
-        self.get_images()
+        # Artwork from indexer is loaded on add (or when the user picks images).
+        # Refresh/update should not re-pull posters/banners/fanart from TVDB.
+        if fetch_images:
+            self.get_images()
 
         self.write_show_nfo()
 
@@ -462,6 +718,7 @@ class TVShow(object):
         logger.debug(f"{self.indexerid}: Loading all episodes from the show directory {self._location}")
 
         media_files = helpers.list_media_files(self._location)
+        logger.debug(f"{self.indexerid}: Found {len(media_files)} media file(s) under {self._location}")
 
         # create TVEpisodes from each media file if possible
         sql_l = []
@@ -484,8 +741,9 @@ class TVShow(object):
             ep_filename = os.path.basename(current_episode.location)
             ep_filename = os.path.splitext(ep_filename)[0]
 
+            # show is already known — do not hit indexers during refresh dir scan
             try:
-                parse_result = NameParser(False, show_object=self, try_indexers=True).parse(ep_filename)
+                parse_result = NameParser(False, show_object=self, try_indexers=False).parse(ep_filename)
             except (InvalidNameException, InvalidShowException):
                 parse_result = None
 
@@ -512,10 +770,12 @@ class TVShow(object):
     def load_episodes_from_db(self):
         logger.debug("Loading all episodes from the database")
         scanned_episodes = {}
+        with self._episodes_load_lock:
+            generation = self._episodes_generation
 
         try:
             main_db_con = db.DBConnection()
-            sql = "SELECT season, episode, showid, show_name FROM tv_episodes JOIN tv_shows WHERE showid = indexer_id and showid = ?"
+            sql = "SELECT * FROM tv_episodes JOIN tv_shows WHERE showid = indexer_id and showid = ?"
             sql_results = main_db_con.select(sql, [self.indexerid])
         except OperationalError as error:
             logger.error(f"Could not load episodes from the DB. Error: {error}")
@@ -531,17 +791,24 @@ class TVShow(object):
             show_name = str(result["show_name"])
 
             if season not in scanned_episodes:
-                logger.debug(f"{showid}: season not in scanned_episodes")
+                logger.debug(f"{showid}: Starting {show_name} load of season: {season}")
                 scanned_episodes[season] = {}
 
             logger.debug(f"{showid}: Loading {show_name} {episode_num(season, episode)} from the DB")
 
             try:
-                episode_object = self.get_episode(season, episode)
+                cached = self.episodes.get(season, {}).get(episode)
+                if cached:
+                    episode_object = cached
+                    # Unsaved edits live on a dirty episode. Reloading the row would discard them.
+                    with episode_object.lock:
+                        if not episode_object.dirty:
+                            episode_object.load_from_db(season, episode, row=result)
+                else:
+                    episode_object = self.get_episode(season, episode, db_row=result)
                 if not episode_object:
                     raise EpisodeNotFoundException
 
-                episode_object.load_from_db(season, episode)
                 scanned_episodes[season][episode] = True
             except EpisodeDeletedException:
                 logger.debug(f"{showid}: Tried loading {show_name} {episode_num(season, episode)} from the DB that should have been deleted, skipping it")
@@ -550,12 +817,36 @@ class TVShow(object):
         if show_name and showid:
             logger.debug(f"{showid}: Finished loading all episodes for {show_name} from the DB")
 
+        with self._episodes_load_lock:
+            if generation == self._episodes_generation:
+                self._episodes_loaded = True
         return scanned_episodes
 
     def load_episodes_from_indexer(self, force_all: bool = False):
         logger.debug(_("{show_id}: Loading all episodes from {indexer_name}...").format(show_id=self.indexerid, indexer_name=self.indexer_name))
 
+        # Always refresh this show's episode cache for a new load cycle
+        try:
+            self.idxr.clear_episode_cache(self.indexerid)
+        except Exception as error:
+            logger.debug(f"clear_episode_cache failed for {self.indexerid}: {error}")
+
         scanned_episodes = {}
+        applied = 0
+        skipped_unchanged = 0
+        sql_l = []
+        written = []
+        existing_rows = {}
+        preload_ok = True
+        try:
+            for row in db.DBConnection().select(
+                "SELECT season, episode, episode_id, subtitles FROM tv_episodes WHERE showid = ?",
+                [self.indexerid],
+            ):
+                existing_rows[(int(row["season"]), int(row["episode"]))] = row
+        except OperationalError as error:
+            logger.error(f"Could not preload episode ids for {self.indexerid}: {error}")
+            preload_ok = False
 
         for indexer_episode in self.idxr.episodes(self):
             if indexer_episode["airedSeason"] not in scanned_episodes:
@@ -576,19 +867,56 @@ class TVShow(object):
             else:
                 try:
                     with episode.lock:
-                        episode.load_from_indexer(indexer_episode["airedSeason"], indexer_episode["airedEpisodeNumber"], force_all=force_all)
-                        episode.save_to_db()
-                        # sql_l.append(episode.get_sql())
+                        result = episode.load_from_indexer(
+                            indexer_episode["airedSeason"],
+                            indexer_episode["airedEpisodeNumber"],
+                            force_all=force_all,
+                            indexer_episode=indexer_episode,
+                        )
+                        if result is False:
+                            continue
+                        if episode.dirty:
+                            # get_sql() returns one mass_action unit: [statement, parameters].
+                            # Append the unit as a whole — do not extend, which would flatten
+                            # statement and params into alternating items and break mass_action
+                            # (sqlite "near 'U': syntax error" when the first char of UPDATE is executed).
+                            if preload_ok:
+                                existing_row = existing_rows.get((int(episode.season), int(episode.episode)), False)
+                                # Absent in the preload is not proof the row is still absent. Recheck before INSERT OR IGNORE.
+                                sql = episode.get_sql() if existing_row is False else episode.get_sql(existing_row=existing_row)
+                            else:
+                                sql = episode.get_sql()
+                            if sql:
+                                sql_l.append(sql)
+                                written.append((episode, episode._mutation))
+                            applied += 1
+                        else:
+                            skipped_unchanged += 1
                 except EpisodeDeletedException:
                     logger.info("The episode was deleted, skipping the rest of the load")
                     continue
 
             scanned_episodes[indexer_episode["airedSeason"]][indexer_episode["airedEpisodeNumber"]] = True
 
-        # Done updating save last update date
-        self.last_update_indexer = datetime.datetime.now().toordinal()
+        if sql_l:
+            results = db.DBConnection().mass_action(sql_l)
+            for (saved, generation), result in zip(written, results or []):
+                updated = getattr(result, "rowcount", 0) or 0
+                with saved.lock:
+                    # A later edit, or an INSERT OR IGNORE that did not change a row, still needs a write.
+                    if updated > 0 and saved._mutation == generation:
+                        saved.dirty = False
+
+        # Done updating save last update date (show-level ordinal for ended-show interval)
+        self.last_update_indexer = sc_now().toordinal()
 
         self.save_to_db()
+
+        logger.debug(
+            "{id}: Indexer episode load finished — applied {applied}, unchanged/skipped {skipped}".format(
+                id=self.indexerid, applied=applied, skipped=skipped_unchanged
+            )
+        )
 
         return scanned_episodes
 
@@ -623,15 +951,20 @@ class TVShow(object):
             logger.info(f"{self.indexerid}: That isn't even a real file dude... {filepath}")
             return None
 
+        basename = os.path.basename(filepath)
         logger.debug(f"{self.indexerid}: Creating episode object from {filepath}")
+        # Refresh/dir scan already knows the show — avoid indexer search hangs (try_indexers=False)
+        logger.debug(f"{self.indexerid}: NameParser starting for {basename} (try_indexers=False)")
 
         try:
-            parse_result = NameParser(show_object=self, try_indexers=True, parse_method=("normal", "anime")[self.is_anime]).parse(
+            parse_result = NameParser(show_object=self, try_indexers=False, parse_method=("normal", "anime")[self.is_anime]).parse(
                 filepath, skip_scene_detection=True
             )
         except (InvalidNameException, InvalidShowException) as error:
-            logger.debug(f"{self.indexerid}: {error}")
+            logger.debug(f"{self.indexerid}: NameParser failed for {basename}: {error}")
             return None
+
+        logger.debug(f"{self.indexerid}: NameParser finished for {basename}")
 
         episodes = [ep for ep in parse_result.episode_numbers if ep is not None]
         if not episodes:
@@ -650,10 +983,12 @@ class TVShow(object):
             check_quality_again = False
             same_file = False
 
-            episode = self.get_episode(season, current_episode)
+            logger.debug(f"{self.indexerid}: get_episode for {episode_num(season, current_episode)}")
+            # Dir/refresh scan is local-only: do not contact the indexer for missing metadata
+            episode = self.get_episode(season, current_episode, allow_indexer=False)
             if not episode:
                 try:
-                    episode = self.get_episode(season, current_episode, filepath)
+                    episode = self.get_episode(season, current_episode, filepath, allow_indexer=False)
                     if not episode:
                         raise EpisodeNotFoundException
                 except EpisodeNotFoundException:
@@ -664,17 +999,20 @@ class TVShow(object):
                 # if there is a new file associated with this ep then re-check the quality
                 if episode.location and os.path.normpath(episode.location) != os.path.normpath(filepath):
                     logger.debug(
-                        f"{self.indexerid}: The old episode had a different file associated with it, "
-                        f"re-checking the quality using the new filename {filepath}"
+                        f"{self.indexerid}: The old episode had a different file associated with it, re-checking the quality using the new filename {filepath}"
                     )
                     check_quality_again = True
 
+                logger.debug(f"{self.indexerid}: Setting location / reading file size for {basename}")
                 with episode.lock:
                     old_size = episode.file_size
                     episode.location = filepath
                     # if the sizes are the same then it's probably the same file
                     same_file = old_size and episode.file_size == old_size
                     episode.check_for_meta_files()
+                logger.debug(f"{self.indexerid}: Location/size done for {basename} size={episode.file_size}")
+
+            logger.debug(f"{self.indexerid}: episode object ready for {episode_num(season, current_episode)}")
 
             if root_episode is None:
                 root_episode = episode
@@ -733,6 +1071,21 @@ class TVShow(object):
                         )
                         episode.status = Quality.compositeStatus(new_status, new_quality)
 
+            # Archived means the file was missing. A file found on re-scan restores Downloaded,
+            # including when the same path and size are already stored.
+            if is_media_file(filepath) and episode.status in Quality.ARCHIVED:
+                restored_quality = Quality.nameQuality(filepath, self.is_anime)
+                with episode.lock:
+                    if episode.status in Quality.ARCHIVED and is_media_file(filepath):
+                        _, archived_quality = Quality.splitCompositeStatus(episode.status)
+                        if restored_quality in (Quality.NONE, Quality.UNKNOWN):
+                            restored_quality = archived_quality
+                        logger.debug(
+                            f"{self.indexerid}: Found {filepath} for an archived episode, setting the status to "
+                            f"DOWNLOADED/{Quality.qualityStrings[restored_quality]}"
+                        )
+                        episode.status = Quality.compositeStatus(DOWNLOADED, restored_quality)
+
             with episode.lock:
                 sql_l.append(episode.get_sql())
 
@@ -747,11 +1100,15 @@ class TVShow(object):
 
         return root_episode
 
-    def load_from_db(self):
+    def load_from_db(self, db_row=None, imdb_row=None):
         """Get Indexer information from database"""
 
-        main_db_con = db.DBConnection(row_type="dict")
-        sql_results = main_db_con.select("SELECT * FROM tv_shows WHERE indexer_id = ?", [self.indexerid])
+        main_db_con = None
+        if db_row is None:
+            main_db_con = db.DBConnection(row_type="dict")
+            sql_results = main_db_con.select("SELECT * FROM tv_shows WHERE indexer_id = ?", [self.indexerid])
+        else:
+            sql_results = [db_row]
 
         if len(sql_results) > 1:
             raise MultipleShowsInDatabaseException()
@@ -789,6 +1146,15 @@ class TVShow(object):
             self.scene = int(sql_results[0]["scene"] or 0)
             self.subtitles = int(sql_results[0]["subtitles"] or 0)
             self.dvdorder = int(sql_results[0]["dvdorder"] or 0)
+            # seasons_order: prefer column; fall back from legacy dvdorder for pre-migration rows
+            try:
+                raw_order = sql_results[0]["seasons_order"]
+            except (KeyError, IndexError, TypeError):
+                raw_order = None
+            if raw_order is None or (isinstance(raw_order, str) and not raw_order.strip()):
+                self.seasons_order = "dvd" if self.dvdorder else "default"
+            else:
+                self.seasons_order = str(raw_order).strip().lower() or "default"
             self.quality = int(sql_results[0]["quality"] or UNKNOWN)
             self.season_folders = int(not int(sql_results[0]["flatten_folders"] or 0))
             self.paused = int(sql_results[0]["paused"] or 0)
@@ -815,17 +1181,33 @@ class TVShow(object):
 
             self.subtitles_sc_metadata = int(sql_results[0]["sub_use_sr_metadata"] or 0)
 
-        main_db_con = db.DBConnection()
-        sql_results = main_db_con.select("SELECT * FROM imdb_info WHERE indexer_id = ?", [self.indexerid])
+            try:
+                self.show_size = int(sql_results[0]["show_size"] or 0)
+            except (KeyError, IndexError, TypeError):
+                self.show_size = 0
 
-        if not sql_results:
-            self.load_imdb_info()
-            sql_results = main_db_con.select("SELECT * FROM imdb_info WHERE indexer_id = ?", [self.indexerid])
-            if not sql_results:
-                logger.info(f"{self.indexerid}: Unable to find IMDb show info in the database")
-                return
+        if imdb_row is None and db_row is None:
+            if main_db_con is None:
+                main_db_con = db.DBConnection(row_type="dict")
+            info_rows = main_db_con.select("SELECT * FROM imdb_info WHERE indexer_id = ?", [self.indexerid])
+            info = dict(info_rows[0]) if info_rows else {}
+        elif imdb_row is None:
+            info = {}
+        else:
+            info = dict(imdb_row)
+        try:
+            tmdb_id = int(info.get("tmdb_id") or 0)
+        except (TypeError, ValueError):
+            tmdb_id = 0
+        # Older rows kept the TMDB id in certificates until the 44.9 upgrade copied it.
+        if not tmdb_id:
+            raw_tmdb_id = str(info.get("certificates") or "").strip()
+            if raw_tmdb_id.isdigit():
+                tmdb_id = int(raw_tmdb_id)
+        if tmdb_id:
+            info["tmdb_id"] = tmdb_id
+        self.imdb_info = info
 
-        self.imdb_info = dict(zip(sql_results[0].keys(), sql_results[0]))
         self.dirty = False
         return True
 
@@ -833,7 +1215,7 @@ class TVShow(object):
         logger.debug(f"{self.indexerid}: Loading show info from {self.indexer_name}")
 
         indexer_show = sickchill.indexer.series(self)
-        if not indexer_show or not getattr(indexer_show, "seriesName"):
+        if not indexer_show or not indexer_show.seriesName:
             raise AttributeError(f"Found {self.indexerid}, but attribute 'seriesName' was empty.")
 
         self.name = indexer_show.seriesName.strip()
@@ -845,6 +1227,13 @@ class TVShow(object):
         self.imdb_id = getattr(indexer_show, "imdbId", "")
         if not self.imdb_id:
             self.imdb_id = helpers.imdb_from_tvdbid_on_tvmaze(self.indexerid)
+        self.check_imdb_id()
+
+        country = getattr(indexer_show, "countryCode", "") or ""
+        if country:
+            info = dict(self.imdb_info or {})
+            info["country_codes"] = country
+            self.imdb_info = info
 
         if hasattr(indexer_show, "airsDayOfWeek") and hasattr(indexer_show, "airsTime"):
             if indexer_show.airsTime and indexer_show.airsDayOfWeek:
@@ -861,136 +1250,81 @@ class TVShow(object):
         self.status = getattr(indexer_show, "status", "Unknown")
 
     def check_imdb_id(self):
-        if self.imdb_id:
-            self.imdb_id = re.sub(r"\D", "", self.imdb_id)
+        """Ensure IMDb ID is in full 'tt' format"""
+        if not self.imdb_id:
+            return
 
-        if self.imdb_id:
-            self.imdb_id = "tt" + self.imdb_id
+        # Remove any non-digit characters first
+        clean_id = re.sub(r"\D", "", self.imdb_id)
 
-        try:
-            int(self.imdb_id.lstrip("t"))
-        except (ValueError, TypeError, AttributeError):
+        if clean_id:
+            self.imdb_id = "tt" + clean_id
+        else:
             self.imdb_id = ""
 
-    def load_imdb_info(self):
-        # TODO: Create shows only database from s3 datasets, possibly distributable from sickchill.github.io until they are integrated into sickindexer
+    def load_tmdb_rating(self):
+        """Refresh the show's audience score from TMDB using the TVDB id.
 
-        # Check that the imdb_id we have is valid for searching
-        self.check_imdb_id()
+        Country of origin comes from TheTVDB during ``load_from_indexer``.
+        IMDb title metadata is not collected.
+        """
+        from sickchill.show.tmdbLists import TMDBListsError, TMDBMissingKeyError, fetch_series_votes
 
-        if not self.imdb_id:
-            # TODO: Load tvmaze/tvdb info into other imdb_info fields
-            # noinspection PyBroadException
-            try:
-                self.imdb_id = helpers.imdb_from_tvdbid_on_tvmaze(self.indexerid)
-            except Exception:
-                self.imdb_id = None
-
+        logger.debug(f"{self.indexerid}: Refreshing TMDB rating")
+        executor = ThreadPoolExecutor(max_workers=1)
+        future = None
         try:
-            client = Cinemagoer()
+            future = executor.submit(fetch_series_votes, self.indexerid)
+            found = future.result(timeout=_TMDB_RATING_TIMEOUT)
+        except FuturesTimeoutError:
+            if future is not None:
+                future.cancel()
+            logger.info(f"{self.indexerid}: TMDB rating timed out after {_TMDB_RATING_TIMEOUT}s")
+            return
+        except TMDBMissingKeyError as error:
+            logger.info(f"{self.indexerid}: TMDB rating skipped: {error}")
+            return
+        except TMDBListsError as error:
+            logger.info(f"{self.indexerid}: TMDB rating failed: {error}")
+            return
+        except Exception as error:
+            logger.info(f"{self.indexerid}: TMDB rating failed: {error}")
+            return
+        finally:
+            # Do not wait for a hung TMDB worker; ShowQueue has to continue.
+            executor.shutdown(wait=False, cancel_futures=True)
 
-            if self.name and not self.imdb_id:
-                logger.debug(f"{self.indexerid}: Trying to find the imdbID for {self.name}")
-                # Add regular name and custom name to be searched first
-                attempts = set()
-                # custom name first, then the name returned by thetvdb
-                for name in {self.custom_name, self.show_name}:
-                    if name:
-                        if self.startyear and not name.strip(")").endswith(f"{self.startyear}"):
-                            # add name (year) first, as it is the most restrictive for matching
-                            attempts.add(f"{name} ({self.startyear})".strip('" '))
-                        # then bare name, without year
-                        attempts.add(name.strip('" '))
+        if not found:
+            logger.debug(f"{self.indexerid}: No TMDB votes for this TVDB id")
+            return
 
-                for attempt in attempts:
-                    logger.debug(f"{self.indexerid}: searching IMDb with {attempt}")
-                    result = client.title2imdbID(attempt, kind="tv series")
-                    if not result:
-                        continue
+        rating, votes, tmdb_id = found
+        info = dict(self.imdb_info or {})
+        info["rating"] = f"{rating:.1f}"
+        info["votes"] = int(votes)
+        if tmdb_id:
+            info["tmdb_id"] = int(tmdb_id)
+        self.imdb_info = info
+        logger.debug(f"{self.indexerid}: TMDB rating {info['rating']} from {info['votes']} votes")
 
-                    if isinstance(result, str):
-                        # if the result is a string each criterion has matched, we can stop searching and use it
-                        logger.debug(f"{self.indexerid}: found IMDb id: {result} for {attempt}, using it")
-                        self.imdb_id = result
-                        break
-
-                if not self.imdb_id:
-                    logger.debug(f"{self.indexerid}: new method failed to determine IMDb id, trying a modified old method")
-                    for attempt in attempts:
-                        results = client.search_movie_advanced(attempt, adult=True)
-
-                        series_results = [
-                            x for x in results if x["title"].strip('" ') in attempts and x["kind"].startswith("tv") and not x["kind"].endswith("episode")
-                        ]
-                        if self.startyear:
-                            series_results = [x for x in results if x["year"] == self.startyear]
-
-                        imdb_id_set = {x.getID() for x in series_results}
-                        if len(imdb_id_set) == 1:
-                            self.imdb_id = imdb_id_set.pop()
-                            break
-
-                        if len(series_results) == 1:
-                            self.imdb_id = list(series_results)[0].getID()
-                            break
-
-                        logger.debug(f"{self.indexerid}: more than imdb one result was found with titles in {attempts}, not using any of them")
-
-            # Make sure the lib didn't give us back something bogus
-            self.check_imdb_id()
-
-            if not self.imdb_id:
-                logger.debug(f"{self.indexerid}: not loading show info from IMDb, because we don't know the imdb_id")
-                return
-
-            logger.debug(f"{self.indexerid}: Loading show info from IMDb")
-            imdb_title: dict = client.get_movie(self.imdb_id.strip("t"))
-            if not imdb_title:
-                return
-
-            self.imdb_info = {
-                "indexer_id": self.indexerid,
-                "imdb_id": imdb_title.setdefault("imdbID", self.imdb_id),
-                "title": imdb_title.setdefault("title", self.name),
-                "year": imdb_title.setdefault("year", self.startyear),
-                "akas": "|".join(imdb_title.setdefault("akas", [])),
-                "runtimes": imdb_title.setdefault("runtimes", [self.runtime])[0],
-                "genres": "|".join(imdb_title.setdefault("genres", [])),
-                "countries": "|".join(imdb_title.get("countries", [])),
-                "country_codes": "|".join(imdb_title.get("country codes", [])),
-                "certificates": "|".join(imdb_title.setdefault("certificates", [])),
-                "rating": str(imdb_title.setdefault("rating", 0.0)),
-                "votes": str(imdb_title.setdefault("votes", 0)),
-                "last_update": datetime.date.today().toordinal(),
-            }
-
-            logger.debug(f"{self.indexerid}: Obtained info from IMDb ->{self.imdb_info}")
-        except KeyError:
-            logger.info(f"Could not get IMDB info for {self.name}")
-        except (
-            TypeError,
-            ValueError,
-            LookupError,
-            IOError,
-            OperationalError,
-            TimeoutError,
-            imdb.IMDbDataAccessError,
-            imdb.IMDbError,
-            NewConnectionError,
-            MaxRetryError,
-        ) as error:
-            logger.info("Could not get IMDB info: see debug logs for details")
-            logger.debug(f"IMDB traceback: {error}", exc_info=True)
-        except SyntaxError:
-            logger.info("Could not get info from IDMb, pip install lxml")
+    def load_imdb_info(self):
+        """Compatibility wrapper. Show metadata no longer comes from IMDb."""
+        self.load_tmdb_rating()
 
     def next_episode(self):
-        current_date = datetime.date.today().toordinal()
-        if not self.next_airdate or self.next_airdate and current_date > try_int(self.next_airdate):
+        """Return ordinal airdate of the next UNAIRED/WANTED episode (cached).
+
+        Refresh when the cache is empty or the cached day has been reached. Using
+        ``>=`` (not only ``>``) matters on air day: once S01Ex leaves UNAIRED/WANTED,
+        the next call must advance to S01Ex+1 instead of keeping today's ordinal and
+        hiding later episodes from the schedule query.
+        """
+        current_date = sc_today().toordinal()
+        if not self.next_airdate or current_date >= try_int(self.next_airdate):
             main_db_con = db.DBConnection()
             sql_results = main_db_con.select(
                 "SELECT airdate, season, episode FROM tv_episodes WHERE showid = ? AND airdate >= ? AND status IN (?,?) ORDER BY airdate LIMIT 1",
-                [self.indexerid, datetime.date.today().toordinal(), UNAIRED, WANTED],
+                [self.indexerid, sc_today().toordinal(), UNAIRED, WANTED],
             )
 
             self.next_airdate = sql_results[0]["airdate"] if sql_results else ""
@@ -1015,13 +1349,23 @@ class TVShow(object):
         ]
 
         main_db_con.mass_action(sql_l)
+        sickchill.show.scene_numbering.invalidate_scene_numbering_cache(self.indexerid, self.indexer)
 
         cache_db_con = db.DBConnection("cache.db")
-        sql_l = [["DELETE FROM scene_exceptions WHERE indexer_id = ?", [self.indexerid]], ["DELETE FROM scene_names WHERE indexer_id = ?", [self.indexerid]]]
+        sql_l = [
+            ["DELETE FROM scene_exceptions WHERE indexer_id = ?", [self.indexerid]],
+            ["DELETE FROM scene_names WHERE indexer_id = ?", [self.indexerid]],
+            ["DELETE FROM results WHERE indexerid = ?", [self.indexerid]],
+        ]
 
         cache_db_con.mass_action(sql_l)
 
-        for provider in sickchill.oldbeard.providers.__all__:
+        # Drop process-global name cache entries for this show (DB rows already deleted)
+        from sickchill.show import name_cache
+
+        name_cache.drop_indexer(self.indexerid)
+
+        for provider in sickchill.providers.__all__:
             if cache_db_con.has_table(provider) and cache_db_con.has_column(provider, "indexerid"):
                 cache_db_con.action("delete from {} WHERE indexerid = ?".format(provider), [self.indexerid])
 
@@ -1037,6 +1381,8 @@ class TVShow(object):
         # remove self from show list
         if self in settings.show_list:
             settings.show_list.remove(self)
+
+        self.flush_episodes()
 
         # clear the cache
         image_cache_dir = os.path.join(settings.CACHE_DIR, "images")
@@ -1145,7 +1491,7 @@ class TVShow(object):
                 # check if downloaded files still exist, update our data if this has changed
                 if not settings.SKIP_REMOVED_FILES:
                     with episode_object.lock:
-                        # if it used to have a file associated with it, and it doesn't anymore then set it to oldbeard.EP_DEFAULT_DELETED_STATUS
+                        # if it used to have a file associated with it, and it doesn't anymore then set it to settings.EP_DEFAULT_DELETED_STATUS
                         if episode_object.status in Quality.DOWNLOADED:
                             if settings.EP_DEFAULT_DELETED_STATUS == ARCHIVED:
                                 old_status_, old_quality = Quality.splitCompositeStatus(episode_object.status)
@@ -1175,6 +1521,19 @@ class TVShow(object):
         if sql_l:
             main_db_con = db.DBConnection()
             main_db_con.mass_action(sql_l)
+
+    def recalculate_show_size(self):
+        """Set show_size from unique episode locations and persist once."""
+        main_db_con = db.DBConnection()
+        sql_results = main_db_con.select(
+            "SELECT COALESCE(SUM(ep_size), 0) AS show_size FROM ("
+            "SELECT MAX(file_size) AS ep_size FROM tv_episodes "
+            "WHERE showid = ? AND IFNULL(location, '') != '' GROUP BY location"
+            ")",
+            [self.indexerid],
+        )
+        self.show_size = int((sql_results[0]["show_size"] if sql_results else 0) or 0)
+        self.save_to_db()
 
     def download_subtitles(self):
         if not os.path.isdir(self._location):
@@ -1223,6 +1582,7 @@ class TVShow(object):
             "sports": self.sports,
             "subtitles": self.subtitles,
             "dvdorder": self.dvdorder,
+            "seasons_order": (self.seasons_order or "default").strip().lower() or "default",
             "startyear": self.startyear,
             "lang": self.lang,
             "imdb_id": self.imdb_id,
@@ -1232,14 +1592,43 @@ class TVShow(object):
             "rls_prefer_words": self.rls_prefer_words,
             "default_ep_status": self.default_ep_status,
             "sub_use_sr_metadata": self.subtitles_sc_metadata,
+            "show_size": int(self.show_size or 0),
         }
 
         main_db_con = db.DBConnection()
         main_db_con.upsert("tv_shows", new_value_dict, control_value_dict)
 
-        if self.imdb_id and self.imdb_info:
-            main_db_con = db.DBConnection()
-            main_db_con.upsert("imdb_info", self.imdb_info, control_value_dict)
+        if self.imdb_info:
+            genres = "|".join(self.genre) if isinstance(self.genre, list) else (self.genre or "")
+            if not genres:
+                genres = self.imdb_info.get("genres") or ""
+            try:
+                votes = int(self.imdb_info.get("votes") or 0)
+            except (TypeError, ValueError):
+                votes = 0
+            try:
+                tmdb_id = int(self.imdb_info.get("tmdb_id") or 0)
+            except (TypeError, ValueError):
+                tmdb_id = 0
+            certificates = self.imdb_info.get("certificates") or ""
+            if str(certificates).strip().isdigit():
+                certificates = ""
+            info_values = {
+                "imdb_id": self.imdb_id or self.imdb_info.get("imdb_id") or "",
+                "tmdb_id": tmdb_id,
+                "title": self.name or self.imdb_info.get("title") or "",
+                "year": self.startyear or self.imdb_info.get("year") or 0,
+                "akas": self.imdb_info.get("akas") or "",
+                "runtimes": self.runtime or self.imdb_info.get("runtimes") or "",
+                "genres": genres or "",
+                "countries": self.imdb_info.get("countries") or "",
+                "country_codes": self.imdb_info.get("country_codes") or "",
+                "certificates": certificates,
+                "rating": "" if self.imdb_info.get("rating") in (None, "") else str(self.imdb_info.get("rating")),
+                "votes": votes,
+                "last_update": self.imdb_info.get("last_update") or sc_today().toordinal(),
+            }
+            main_db_con.upsert("imdb_info", info_values, control_value_dict)
 
     def __str__(self):
         info_list = [
@@ -1268,7 +1657,48 @@ class TVShow(object):
     def qualities_to_string(qualities=None):
         return ", ".join([Quality.qualityStrings[quality] for quality in qualities or [] if quality and quality in Quality.qualityStrings]) or "None"
 
-    def want_episode(self, season, episode, quality, manual_search=False, down_cur_quality=False):
+    def episode_rows_by_season_episode(self):
+        """Return ``{(season, episode): row}`` for this show, including joined tv_shows columns."""
+        main_db_con = db.DBConnection()
+        rows = main_db_con.select(
+            "SELECT * FROM tv_episodes JOIN tv_shows WHERE showid = indexer_id and showid = ?",
+            [self.indexerid],
+        )
+        return {(int(row["season"]), int(row["episode"])): row for row in rows}
+
+    def load_episode_statuses(self, pairs):
+        """Return ``{(season, episode): status}`` for pairs. Missing rows map to ``STATUS_NOT_IN_DB``."""
+        unique = []
+        seen = set()
+        for season, episode in pairs:
+            key = (int(season), int(episode))
+            if key not in seen:
+                seen.add(key)
+                unique.append(key)
+
+        found = {}
+        if not unique:
+            return found
+
+        main_db_con = db.DBConnection()
+        # Two bound values per pair, plus showid. Stay under SQLite's default variable limit.
+        chunk_size = 300
+        for start in range(0, len(unique), chunk_size):
+            part = unique[start : start + chunk_size]
+            clauses = " OR ".join(["(season = ? AND episode = ?)"] * len(part))
+            params = [self.indexerid]
+            for season, episode in part:
+                params.extend((season, episode))
+            rows = main_db_con.select(
+                f"SELECT season, episode, status FROM tv_episodes WHERE showid = ? AND ({clauses})",
+                params,
+            )
+            for row in rows:
+                found[(int(row["season"]), int(row["episode"]))] = int(row["status"])
+
+        return {key: found.get(key, STATUS_NOT_IN_DB) for key in unique}
+
+    def want_episode(self, season, episode, quality, manual_search=False, down_cur_quality=False, known_status=None, release_name=None):
         allowed_qualities, preferred_qualities = Quality.splitQuality(self.quality)
         logger.debug(
             f"Any,Best = [ {self.qualities_to_string(allowed_qualities)} ] [ {self.qualities_to_string(preferred_qualities)} ]"
@@ -1283,10 +1713,14 @@ class TVShow(object):
             )
             return False
 
-        main_db_con = db.DBConnection()
-        sql_results = main_db_con.select("SELECT status FROM tv_episodes WHERE showid = ? AND season = ? AND episode = ?", [self.indexerid, season, episode])
+        if known_status is None:
+            main_db_con = db.DBConnection()
+            sql_results = main_db_con.select(
+                "SELECT status FROM tv_episodes WHERE showid = ? AND season = ? AND episode = ?", [self.indexerid, season, episode]
+            )
+            known_status = int(sql_results[0]["status"]) if sql_results else STATUS_NOT_IN_DB
 
-        if not sql_results or not len(sql_results):
+        if known_status is STATUS_NOT_IN_DB:
             logger.debug(
                 "Unable to find a matching episode in database, ignoring found result for {name} {ep} with quality {quality}".format(
                     name=self.name, ep=episode_num(season, episode), quality=Quality.qualityStrings[quality]
@@ -1294,7 +1728,7 @@ class TVShow(object):
             )
             return False
 
-        ep_status = int(sql_results[0]["status"])
+        ep_status = int(known_status)
         ep_status_text = statusStrings[ep_status]
 
         if ep_status in Quality.ARCHIVED + [UNAIRED, SKIPPED, IGNORED] and not manual_search:
@@ -1314,24 +1748,52 @@ class TVShow(object):
                 )
             )
             return True
-        elif manual_search:
-            if (down_cur_quality and quality >= cur_quality) or (not down_cur_quality and quality != cur_quality):
+        elif manual_search and ((down_cur_quality and quality >= cur_quality) or (not down_cur_quality and quality != cur_quality)):
+            logger.debug(
+                "Usually ignoring found result, but forced search allows the quality, getting found result for {name} {ep} with quality {quality}".format(
+                    name=self.name, ep=episode_num(season, episode), quality=Quality.qualityStrings[quality]
+                )
+            )
+            return True
+
+        snatched_or_downloaded = Quality.DOWNLOADED + Quality.SNATCHED + Quality.SNATCHED_PROPER + Quality.SNATCHED_BEST
+        # Preferred qualities are final. With no Preferred list, any Allowed quality is final.
+        final_qualities = preferred_qualities or allowed_qualities
+        if ep_status in snatched_or_downloaded and cur_quality in final_qualities:
+            if release_name and quality == cur_quality and self._matching_proper_wanted(season, episode, quality, release_name):
                 logger.debug(
-                    "Usually ignoring found result, but forced search allows the quality,"
-                    " getting found result for {name} {ep} with quality {quality}".format(
-                        name=self.name, ep=episode_num(season, episode), quality=Quality.qualityStrings[quality]
+                    "Found a matching proper for final quality {existing_quality}, getting found result for {name} {ep}".format(
+                        existing_quality=Quality.qualityStrings[cur_quality],
+                        name=self.name,
+                        ep=episode_num(season, episode),
                     )
                 )
                 return True
+            logger.debug(
+                "Episode already exists with final quality {existing_quality}, ignoring found result for {name} {ep} with quality {new_quality}".format(
+                    existing_quality=Quality.qualityStrings[cur_quality],
+                    name=self.name,
+                    ep=episode_num(season, episode),
+                    new_quality=Quality.qualityStrings[quality],
+                )
+            )
+            return False
 
-        if (
-            ep_status in Quality.DOWNLOADED + Quality.SNATCHED + Quality.SNATCHED_PROPER
-            and quality in preferred_qualities
-            and (quality > cur_quality or cur_quality not in preferred_qualities)
-        ):
+        if ep_status in snatched_or_downloaded and quality in preferred_qualities and cur_quality not in preferred_qualities:
             logger.debug(
                 "Episode already exists with quality {existing_quality} but the found result"
                 " quality {new_quality} is wanted more, getting found result for {name} {ep}".format(
+                    existing_quality=Quality.qualityStrings[cur_quality],
+                    new_quality=Quality.qualityStrings[quality],
+                    name=self.name,
+                    ep=episode_num(season, episode),
+                )
+            )
+            return True
+        elif ep_status in snatched_or_downloaded and not preferred_qualities and quality in allowed_qualities and cur_quality not in allowed_qualities:
+            logger.debug(
+                "Episode already exists with quality {existing_quality}, which is not allowed,"
+                " getting found result for {name} {ep} with quality {new_quality}".format(
                     existing_quality=Quality.qualityStrings[cur_quality],
                     new_quality=Quality.qualityStrings[quality],
                     name=self.name,
@@ -1357,6 +1819,46 @@ class TVShow(object):
                 )
             )
         return False
+
+    def _matching_proper_wanted(self, season, episode, quality, release_name):
+        """Accept a PROPER/REPACK of the current final release when proper searching is enabled."""
+        if not getattr(settings, "DOWNLOAD_PROPERS", False):
+            return False
+        from sickchill.helper import helpers
+
+        main_db_con = db.DBConnection()
+        rows = main_db_con.select(
+            "SELECT release_name, release_group, status FROM tv_episodes WHERE showid = ? AND season = ? AND episode = ?",
+            [self.indexerid, season, episode],
+        )
+        prior_name = (rows[0]["release_name"] if rows else "") or ""
+        prior_group = (rows[0]["release_group"] if rows else "") or ""
+        ep_status, _quality = Quality.splitCompositeStatus(int(rows[0]["status"])) if rows else (None, None)
+        pending_snatch = ep_status in (SNATCHED, SNATCHED_PROPER, SNATCHED_BEST)
+        if pending_snatch or not prior_name:
+            actions = ",".join(str(action) for action in Quality.SNATCHED + Quality.SNATCHED_BEST + Quality.SNATCHED_PROPER + Quality.DOWNLOADED)
+            history = main_db_con.select(
+                "SELECT resource FROM history WHERE showid = ? AND season = ? AND episode = ? AND quality = ? "
+                f"AND action IN ({actions}) ORDER BY date DESC LIMIT 1",
+                [self.indexerid, season, episode, quality],
+            )
+            if history:
+                prior_name = history[0]["resource"] or prior_name
+        actions = ",".join(str(action) for action in Quality.SNATCHED + Quality.SNATCHED_BEST + Quality.SNATCHED_PROPER + Quality.DOWNLOADED)
+        history_rows = main_db_con.select(
+            f"SELECT resource FROM history WHERE showid = ? AND season = ? AND episode = ? AND quality = ? AND action IN ({actions})",
+            [self.indexerid, season, episode, quality],
+        )
+        if any(helpers.release_names_are_identical(row["resource"], release_name) for row in history_rows or []):
+            return False
+        return helpers.proper_matches_prior_release(
+            release_name,
+            prior_name,
+            prior_group=prior_group,
+            quality=quality,
+            prior_quality=quality,
+            anime=bool(getattr(self, "is_anime", False) or getattr(self, "anime", False)),
+        )
 
     def get_overview(self, episode_status, backlog=False):
         """
@@ -1400,10 +1902,12 @@ class TVShow(object):
     def __getstate__(self):
         d = dict(self.__dict__)
         del d["lock"]
+        del d["_episodes_load_lock"]
         return d
 
     def __setstate__(self, d):
         d["lock"] = threading.Lock()
+        d["_episodes_load_lock"] = threading.Lock()
         self.__dict__.update(d)
 
 
@@ -1428,8 +1932,11 @@ class TVEpisode(object):
     release_group = DirtySetter("")
     indexer = DirtySetter(1)
     startyear = DirtySetter("")
+    # TVDB episode lastUpdated (unix); used to skip no-op indexer rewrites (Phase 2)
+    last_update_indexer = DirtySetter(0)
 
-    def __init__(self, show: TVShow, season, episode, ep_file=""):
+    def __init__(self, show: TVShow, season, episode, ep_file="", allow_indexer: bool = True, db_row=None):
+        self._mutation = 0
         self.season: int = season
         self.episode: int = episode
         self._location = ep_file
@@ -1449,7 +1956,7 @@ class TVEpisode(object):
 
         self.lock = threading.Lock()
 
-        self.specify_episode(self.season, self.episode)
+        self.specify_episode(self.season, self.episode, allow_indexer=allow_indexer, db_row=db_row)
 
         self.related_episodes = []
 
@@ -1463,11 +1970,12 @@ class TVEpisode(object):
 
     @location.setter
     def location(self, new_location):
-        logger.debug(f"Setter sets location to {new_location}")
-
-        # self._location = newLocation
+        # Only log when the path actually changes — load_from_db during daily search
         if self._location != new_location:
+            if new_location != "":
+                logger.debug(f"Setter sets Episode location to {new_location}")
             self.dirty = True
+            self._mutation += 1
 
         self._location = new_location
 
@@ -1537,8 +2045,8 @@ class TVEpisode(object):
 
         self.subtitles, new_subtitles = subtitles.download_subtitles(self, force_lang)
 
-        self.subtitles_searchcount += 1 if self.subtitles_searchcount else 1
-        self.subtitles_lastsearch = datetime.datetime.now().strftime(dateTimeFormat)
+        self.subtitles_searchcount += 1
+        self.subtitles_lastsearch = sc_now().strftime(dateTimeFormat)
         self.save_to_db()
 
         if new_subtitles:
@@ -1585,32 +2093,37 @@ class TVEpisode(object):
         # if either setting has changed return true, if not return false
         return old_has_nfo != self.has_nfo or old_has_tbn != self.has_tbn
 
-    def specify_episode(self, season, episode):
-        sql_results = self.load_from_db(season, episode)
+    def specify_episode(self, season, episode, allow_indexer: bool = True, db_row=None):
+        sql_results = self.load_from_db(season, episode, row=db_row)
 
-        if not sql_results:
+        if not sql_results and os.path.isfile(self.location):
             # only load from NFO if we didn't load from DB
-            if os.path.isfile(self.location):
-                try:
-                    self.load_from_nfo(self.location)
-                except NoNFOException:
-                    logger.error(f"{self.show.indexerid}: There was an error loading the NFO for episode {episode_num(season, episode)}")
+            try:
+                self.load_from_nfo(self.location)
+            except NoNFOException:
+                logger.error(f"{self.show.indexerid}: There was an error loading the NFO for episode {episode_num(season, episode)}")
 
-                # if we tried loading it from NFO and didn't find the NFO, try the Indexers
-                if not self.has_nfo:
+            # if we tried loading it from NFO and didn't find the NFO, try the Indexers
+            # (unless caller requested local-only, e.g. refresh dir scan)
+            if not self.has_nfo:
+                result = None
+                if allow_indexer:
                     try:
                         result = self.load_from_indexer(season, episode)
                     except EpisodeDeletedException:
                         result = None
 
-                    # if we failed SQL *and* NFO, Indexers then fail
-                    if not result:
-                        raise EpisodeNotFoundException("Couldn't find episode {ep}".format(ep=episode_num(season, episode)))
+                # if we failed SQL *and* NFO, Indexers then fail
+                if not result:
+                    raise EpisodeNotFoundException("Couldn't find episode {ep}".format(ep=episode_num(season, episode)))
 
-    def load_from_db(self, season, episode):
-        main_db_con = db.DBConnection()
-        sql = "SELECT * FROM tv_episodes JOIN tv_shows WHERE showid = indexer_id and showid = ? AND season = ? AND episode = ?"
-        sql_results = main_db_con.select(sql, [self.show.indexerid, season, episode])
+    def load_from_db(self, season, episode, row=None):
+        if row is None:
+            main_db_con = db.DBConnection()
+            sql = "SELECT * FROM tv_episodes JOIN tv_shows WHERE showid = indexer_id and showid = ? AND season = ? AND episode = ?"
+            sql_results = main_db_con.select(sql, [self.show.indexerid, season, episode])
+        else:
+            sql_results = [row]
 
         if len(sql_results) > 1:
             raise MultipleEpisodesInDatabaseException("Your DB has two records for the same show somehow.")
@@ -1618,15 +2131,28 @@ class TVEpisode(object):
             logger.debug("{id}: Episode {ep} not found in the database".format(id=self.show.indexerid, ep=episode_num(season, episode)))
             return False
         else:
+            self.dirty = True
+
+            # Reset episode object state before populating
+            self.name = ""
+            self.description = ""
+            self.subtitles = []
+            self.subtitles_searchcount = 0
+            self.subtitles_lastsearch = str(datetime.datetime.min)
+            existing_location = self._location
+            self._location = existing_location or ""
+            self.file_size = 0
+            self.release_name = ""
+            self.release_group = ""
+            self._release_group = ""
+
             if sql_results[0]["name"]:
                 self.name = sql_results[0]["name"]
 
             self.season = season
             self.episode = episode
             self.absolute_number = try_int(sql_results[0]["absolute_number"])
-            self.description = sql_results[0]["description"]
-            if not self.description:
-                self.description = ""
+            self.description = sql_results[0]["description"] or ""
             if sql_results[0]["subtitles"] and sql_results[0]["subtitles"]:
                 self.subtitles = sql_results[0]["subtitles"].split(",")
             self.subtitles_searchcount = int(sql_results[0]["subtitles_searchcount"])
@@ -1635,31 +2161,40 @@ class TVEpisode(object):
             self.status = int(sql_results[0]["status"] or -1)
             self.startyear = str(sql_results[0]["startyear"] or "")
 
-            # don't overwrite my location
-            if sql_results[0]["location"] and not self._location:
-                self.location = os.path.normpath(sql_results[0]["location"])
+            db_location = sql_results[0]["location"]
+            db_file_size = try_int(sql_results[0]["file_size"], 0)
+            normalized_db_location = os.path.normpath(db_location) if db_location else ""
+            normalized_existing = os.path.normpath(self._location) if self._location else ""
 
-            if sql_results[0]["file_size"]:
-                self.file_size = int(sql_results[0]["file_size"])
-            else:
-                self.file_size = 0
+            # Don't overwrite an in-memory location. Trust a recorded DB size when the path is unchanged.
+            if normalized_db_location and not normalized_existing:
+                self._location = normalized_db_location
+                if db_file_size:
+                    self.file_size = db_file_size
+                elif os.path.isfile(normalized_db_location):
+                    self.file_size = os.path.getsize(normalized_db_location)
+            elif normalized_existing:
+                if normalized_db_location and normalized_existing == normalized_db_location and db_file_size:
+                    self.file_size = db_file_size
+                elif os.path.isfile(self._location):
+                    self.file_size = os.path.getsize(self._location)
 
             self.indexerid = int(sql_results[0]["indexerid"])
             self.indexer = int(sql_results[0]["indexer"])
 
-            sickchill.oldbeard.scene_numbering.xem_refresh(self.show.indexerid, self.show.indexer)
+            sickchill.show.scene_numbering.xem_refresh(self.show.indexerid, self.show.indexer)
 
             self.scene_season = try_int(sql_results[0]["scene_season"])
             self.scene_episode = try_int(sql_results[0]["scene_episode"])
             self.scene_absolute_number = try_int(sql_results[0]["scene_absolute_number"])
 
             if self.scene_absolute_number == 0:
-                self.scene_absolute_number = sickchill.oldbeard.scene_numbering.get_scene_absolute_numbering(
+                self.scene_absolute_number = sickchill.show.scene_numbering.get_scene_absolute_numbering(
                     self.show.indexerid, self.show.indexer, self.absolute_number
                 )
 
             if self.scene_season == 0 or self.scene_episode == 0:
-                self.scene_season, self.scene_episode = sickchill.oldbeard.scene_numbering.get_scene_numbering(
+                self.scene_season, self.scene_episode = sickchill.show.scene_numbering.get_scene_numbering(
                     self.show.indexerid, self.show.indexer, self.season, self.episode
                 )
 
@@ -1675,11 +2210,139 @@ class TVEpisode(object):
             if sql_results[0]["release_group"] is not None:
                 self.release_group = sql_results[0]["release_group"]
 
+            try:
+                self.last_update_indexer = try_int(sql_results[0]["last_update_indexer"], 0)
+            except (KeyError, IndexError, TypeError):
+                self.last_update_indexer = 0
+
             self.dirty = False
             return True
 
-    def load_from_indexer(self, season=None, episode=None, force_all: bool = False):
-        indexer_episode = self.idxr.episode(self.show, season or self.season, episode or self.episode)
+    def apply_tba_indexer_packet(self, packet: dict) -> list:
+        """
+        Apply metadata from a V4-mapped TVDB episode dict after a TBA name upgrade.
+
+        Sets name and related fields present on the same packet (description, airdate,
+        absolute_number, indexerid, last_update_indexer). Does not change status or delete.
+
+        :param packet: Mapped episode dict (episodeName / firstAired / lastUpdated keys)
+        :return: List of field names that changed
+        """
+        if not isinstance(packet, dict):
+            return []
+
+        new_name = (packet.get("episodeName") or "").strip()
+        if not new_name or new_name == "TBA":
+            return []
+
+        if self.name != "TBA":
+            return []
+
+        changed = []
+        old_name = self.name
+        self.name = new_name
+        if self.name != old_name:
+            changed.append("name")
+
+        overview = packet.get("overview")
+        if overview is not None:
+            overview = str(overview).strip()
+            if overview and overview != self.description:
+                self.description = overview
+                changed.append("description")
+
+        first_aired = packet.get("firstAired")
+        if first_aired and first_aired != "0000-00-00":
+            try:
+                raw_airdate = [int(x) for x in str(first_aired).split("-")]
+                new_airdate = datetime.date(raw_airdate[0], raw_airdate[1], raw_airdate[2])
+                if new_airdate != self.airdate:
+                    self.airdate = new_airdate
+                    changed.append("airdate")
+            except (ValueError, IndexError, TypeError):
+                logger.debug(f"Ignoring unparseable firstAired {first_aired!r} for {self.show.name} {episode_num(self.season, self.episode)} during TBA update")
+
+        if packet.get("absoluteNumber") not in (None, ""):
+            new_absolute = try_int(packet.get("absoluteNumber"), None)
+            if new_absolute is not None and new_absolute != self.absolute_number:
+                self.absolute_number = new_absolute
+                changed.append("absolute_number")
+
+        if packet.get("id"):
+            try:
+                new_indexerid = int(packet.get("id"))
+            except (TypeError, ValueError):
+                new_indexerid = 0
+            if new_indexerid and new_indexerid != self.indexerid:
+                self.indexerid = new_indexerid
+                changed.append("indexerid")
+
+        remote_lu = try_int(packet.get("lastUpdated"), 0)
+        if remote_lu and remote_lu != int(self.last_update_indexer or 0):
+            self.last_update_indexer = remote_lu
+            changed.append("last_update_indexer")
+
+        return changed
+
+    def _promote_aired_unaired_status(self, force_all: bool = False) -> bool:
+        """Move UNAIRED/UNKNOWN to Skipped or the show default once the airdate is past.
+
+        Other statuses are left alone, including Wanted, Skipped, and anything with a file.
+        A future airdate or a missing airdate stays UNAIRED. ``force_all`` matches
+        ``load_from_indexer``: it skips the SHOW_SKIP_OLDER window and uses the show default.
+
+        :return: True when status changed
+        """
+        old_status = getattr(self, "status", None)
+        if old_status not in (UNAIRED, UNKNOWN):
+            return False
+
+        airdate = getattr(self, "airdate", None)
+        if not isinstance(airdate, datetime.date) or airdate >= sc_today() or airdate <= datetime.date.min:
+            return False
+
+        location = self.location if isinstance(getattr(self, "location", None), str) else ""
+        if location and os.path.isfile(location):
+            return False
+
+        show = getattr(self, "show", None)
+        show_location = getattr(show, "get_location", "") if show is not None else ""
+        if (
+            isinstance(show_location, str)
+            and show_location
+            and not os.path.isdir(show_location)
+            and not settings.CREATE_MISSING_SHOW_DIRS
+            and not settings.ADD_SHOWS_WO_DIR
+        ):
+            return False
+
+        if getattr(self, "season", None) == 0:
+            self.status = SKIPPED
+            logger.debug(f"Episode is a Special, marking: {statusStrings[self.status]}")
+        elif settings.SHOW_SKIP_OLDER > 0 and not force_all:
+            # Only UNAIRED/UNKNOWN reach here. Older than the window becomes Skipped
+            # even when the show default is Wanted. A force load skips this window.
+            if airdate < sc_today() - datetime.timedelta(days=settings.SHOW_SKIP_OLDER):
+                self.status = SKIPPED
+                logger.debug(f"Episode air date is older than settings, marking: {statusStrings[self.status]}")
+            else:
+                self.status = self.show.default_ep_status
+                logger.debug(f"Episode air date is newer than settings, marking: {statusStrings[self.status]}")
+        else:
+            self.status = self.show.default_ep_status
+            logger.debug(f"Episode has already aired, marking: {statusStrings[self.status]}")
+
+        return self.status != old_status
+
+    def load_from_indexer(self, season=None, episode=None, force_all: bool = False, indexer_episode=None):
+        """
+        Load episode metadata from the indexer.
+
+        :param indexer_episode: Optional pre-fetched episode dict (avoids a second HTTP call during bulk load).
+        :return: True if applied (or skipped as unchanged), False on hard failure.
+        """
+        if indexer_episode is None:
+            indexer_episode = self.idxr.episode(self.show, season or self.season, episode or self.episode)
         if not indexer_episode:
             if self.name:
                 logger.debug("{} timed out, but we have enough info from other sources, allowing the error".format(self.indexer_name))
@@ -1687,6 +2350,22 @@ class TVEpisode(object):
 
             logger.error("{} timed out, unable to create the episode".format(self.indexer_name))
             return False
+
+        # Skip no-op rewrites when TVDB lastUpdated has not advanced (Phase 2 call reduction)
+        remote_last_updated = try_int(indexer_episode.get("lastUpdated"), 0)
+        if not force_all and remote_last_updated and self.last_update_indexer and remote_last_updated <= int(self.last_update_indexer or 0):
+            logger.debug(
+                "{id}: Skipping indexer apply for {ep}; lastUpdated {remote} <= stored {local}".format(
+                    id=self.show.indexerid,
+                    ep=episode_num(season or self.season, episode or self.episode),
+                    remote=remote_last_updated,
+                    local=self.last_update_indexer,
+                )
+            )
+            # TVDB often does not bump lastUpdated when a day passes. Still promote an
+            # aired UNAIRED/UNKNOWN episode, or it stays unaired until a force update.
+            TVEpisode._promote_aired_unaired_status(self, force_all=False)
+            return True
 
         if not indexer_episode.get("episodeName"):
             if self.name:
@@ -1696,8 +2375,9 @@ class TVEpisode(object):
                     )
                 )
             else:
+                self.name = "TBA"
                 logger.info(
-                    "This episode {show} - {ep} has no name on {indexer}. Setting to an empty string".format(
+                    "This episode {show} - {ep} has no name on {indexer}. Setting to TBA".format(
                         show=self.show.name, ep=episode_num(season, episode), indexer=self.indexer_name
                     )
                 )
@@ -1721,13 +2401,11 @@ class TVEpisode(object):
         self.season = (season, self.season)[season is None]
         self.episode = (episode, self.episode)[season is None]
 
-        sickchill.oldbeard.scene_numbering.xem_refresh(self.show.indexerid, self.show.indexer)
+        sickchill.show.scene_numbering.xem_refresh(self.show.indexerid, self.show.indexer)
 
-        self.scene_absolute_number = sickchill.oldbeard.scene_numbering.get_scene_absolute_numbering(
-            self.show.indexerid, self.show.indexer, self.absolute_number
-        )
+        self.scene_absolute_number = sickchill.show.scene_numbering.get_scene_absolute_numbering(self.show.indexerid, self.show.indexer, self.absolute_number)
 
-        self.scene_season, self.scene_episode = sickchill.oldbeard.scene_numbering.get_scene_numbering(
+        self.scene_season, self.scene_episode = sickchill.show.scene_numbering.get_scene_numbering(
             self.show.indexerid, self.show.indexer, self.season, self.episode
         )
 
@@ -1763,6 +2441,12 @@ class TVEpisode(object):
                 self.delete_episode()
             return False
 
+        if remote_last_updated:
+            self.last_update_indexer = remote_last_updated
+        elif not self.last_update_indexer:
+            # No TVDB timestamp; stamp local apply time so future empty lastUpdated does not thrash
+            self.last_update_indexer = int(time.time())
+
         if not os.path.isdir(self.show.get_location) and not settings.CREATE_MISSING_SHOW_DIRS and not settings.ADD_SHOWS_WO_DIR:
             logger.info(f"The show dir {self.show.get_location} is missing, not bothering to change the episode statuses since it'd probably be invalid")
             return
@@ -1775,27 +2459,11 @@ class TVEpisode(object):
             )
 
         if not os.path.isfile(self.location):
-            if self.airdate >= datetime.date.today() or self.airdate <= datetime.date.min:
+            if self.airdate >= sc_today() or self.airdate <= datetime.date.min:
                 logger.debug(f"{self.show.indexerid}: Episode airs in the future or has no airdate, marking it {statusStrings[UNAIRED]}")
                 self.status = UNAIRED
-            elif self.status in [UNAIRED, UNKNOWN]:
-                if self.season == 0:
-                    self.status = SKIPPED
-                    logger.debug(f"Episode is a Special, marking: {statusStrings[self.status]}")
-                else:
-                    if settings.SHOW_SKIP_OLDER > 0 and not force_all:
-                        # Only do UNAIRED/UNKNOWN, it could already be snatched/ignored/skipped, or downloaded/archived to disconnected media
-                        # auto-skip specials and check date in delta period too.
-                        if self.airdate < datetime.date.today() - datetime.timedelta(days=settings.SHOW_SKIP_OLDER):
-                            self.status = SKIPPED
-                            logger.debug(f"Episode air date is older than settings, marking: {statusStrings[self.status]}")
-                        else:
-                            self.status = self.show.default_ep_status
-                            logger.debug(f"Episode air date is newer than settings, marking: {statusStrings[self.status]}")
-                    else:
-                        self.status = self.show.default_ep_status
-                        logger.debug(f"Episode has already aired, marking: {statusStrings[self.status]}")
-            else:
+            elif not TVEpisode._promote_aired_unaired_status(self, force_all=force_all) and self.status not in (UNAIRED, UNKNOWN):
+                # Wanted, skipped, snatched, ignored, downloaded, and archived stay as they are.
                 logger.debug(f"Not touching status [ {statusStrings[self.status]} ] It could be skipped/ignored/snatched/archived")
 
         elif is_media_file(self.location):
@@ -1858,13 +2526,13 @@ class TVEpisode(object):
                     self.episode = int(ep_details.findtext("episode"))
                     self.season = int(ep_details.findtext("season"))
 
-                    sickchill.oldbeard.scene_numbering.xem_refresh(self.show.indexerid, self.show.indexer)
+                    sickchill.show.scene_numbering.xem_refresh(self.show.indexerid, self.show.indexer)
 
-                    self.scene_absolute_number = sickchill.oldbeard.scene_numbering.get_scene_absolute_numbering(
+                    self.scene_absolute_number = sickchill.show.scene_numbering.get_scene_absolute_numbering(
                         self.show.indexerid, self.show.indexer, self.absolute_number
                     )
 
-                    self.scene_season, self.scene_episode = sickchill.oldbeard.scene_numbering.get_scene_numbering(
+                    self.scene_season, self.scene_episode = sickchill.show.scene_numbering.get_scene_numbering(
                         self.show.indexerid, self.show.indexer, self.season, self.episode
                     )
 
@@ -1943,9 +2611,12 @@ class TVEpisode(object):
         main_db_con.action("DELETE FROM tv_episodes WHERE showid = ? AND season = ? AND episode = ?", [self.show.indexerid, self.season, self.episode])
         raise EpisodeDeletedException()
 
-    def get_sql(self):
+    def get_sql(self, existing_row=None):
         """
         Creates SQL queue for this episode if any of its data has been changed since the last save.
+
+        :param existing_row: Row with episode_id and subtitles from a bulk read. ``False`` means the
+            row is known to be absent. ``None`` selects it here.
 
         forceSave: If True it will create SQL queue even if no data has been changed since the
                     last save (aka if the record is not dirty).
@@ -1955,11 +2626,16 @@ class TVEpisode(object):
                 logger.debug(f"{self.show.indexerid}: Not creating SQL queue - record is not dirty")
                 return
 
-            main_db_con = db.DBConnection()
-            rows = main_db_con.select(
-                "SELECT episode_id, subtitles FROM tv_episodes WHERE showid = ? AND season = ? AND episode = ?",
-                [self.show.indexerid, self.season, self.episode],
-            )
+            if existing_row is None:
+                main_db_con = db.DBConnection()
+                rows = main_db_con.select(
+                    "SELECT episode_id, subtitles FROM tv_episodes WHERE showid = ? AND season = ? AND episode = ?",
+                    [self.show.indexerid, self.season, self.episode],
+                )
+            elif existing_row is False:
+                rows = []
+            else:
+                rows = [existing_row]
 
             ep_id = None
             if rows:
@@ -1970,10 +2646,12 @@ class TVEpisode(object):
                 # Multi or added subtitle or removed subtitles
                 if settings.SUBTITLES_MULTI or not rows[0]["subtitles"] or not self.subtitles:
                     return [
-                        "UPDATE tv_episodes SET indexerid = ?, indexer = ?, name = ?, description = ?, subtitles = ?, "
-                        "subtitles_searchcount = ?, subtitles_lastsearch = ?, airdate = ?, hasnfo = ?, hastbn = ?, status = ?, "
-                        "location = ?, file_size = ?, release_name = ?, is_proper = ?, showid = ?, season = ?, episode = ?, "
-                        "absolute_number = ?, version = ?, release_group = ? WHERE episode_id = ?",
+                        (
+                            "UPDATE tv_episodes SET indexerid = ?, indexer = ?, name = ?, description = ?, subtitles = ?, "
+                            "subtitles_searchcount = ?, subtitles_lastsearch = ?, airdate = ?, hasnfo = ?, hastbn = ?, status = ?, "
+                            "location = ?, file_size = ?, release_name = ?, is_proper = ?, showid = ?, season = ?, episode = ?, "
+                            "absolute_number = ?, version = ?, release_group = ?, last_update_indexer = ? WHERE episode_id = ?"
+                        ),
                         [
                             self.indexerid,
                             self.indexer,
@@ -1996,16 +2674,19 @@ class TVEpisode(object):
                             self.absolute_number,
                             self.version,
                             self.release_group,
+                            int(self.last_update_indexer or 0),
                             ep_id,
                         ],
                     ]
 
                 # Don't update the subtitle language when the srt file doesn't contain the alpha2 code, keep value from subliminal
                 return [
-                    "UPDATE tv_episodes SET indexerid = ?, indexer = ?, name = ?, description = ?, "
-                    "subtitles_searchcount = ?, subtitles_lastsearch = ?, airdate = ?, hasnfo = ?, hastbn = ?, status = ?, "
-                    "location = ?, file_size = ?, release_name = ?, is_proper = ?, showid = ?, season = ?, episode = ?, "
-                    "absolute_number = ?, version = ?, release_group = ? WHERE episode_id = ?",
+                    (
+                        "UPDATE tv_episodes SET indexerid = ?, indexer = ?, name = ?, description = ?, "
+                        "subtitles_searchcount = ?, subtitles_lastsearch = ?, airdate = ?, hasnfo = ?, hastbn = ?, status = ?, "
+                        "location = ?, file_size = ?, release_name = ?, is_proper = ?, showid = ?, season = ?, episode = ?, "
+                        "absolute_number = ?, version = ?, release_group = ?, last_update_indexer = ? WHERE episode_id = ?"
+                    ),
                     [
                         self.indexerid,
                         self.indexer,
@@ -2027,17 +2708,20 @@ class TVEpisode(object):
                         self.absolute_number,
                         self.version,
                         self.release_group,
+                        int(self.last_update_indexer or 0),
                         ep_id,
                     ],
                 ]
             else:
                 # use a custom insert method to get the data into the DB.
                 return [
-                    "INSERT OR IGNORE INTO tv_episodes (episode_id, indexerid, indexer, name, description, subtitles, "
-                    "subtitles_searchcount, subtitles_lastsearch, airdate, hasnfo, hastbn, status, location, file_size, "
-                    "release_name, is_proper, showid, season, episode, absolute_number, version, release_group) VALUES "
-                    "((SELECT episode_id FROM tv_episodes WHERE showid = ? AND season = ? AND episode = ?)"
-                    ",?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?);",
+                    (
+                        "INSERT OR IGNORE INTO tv_episodes (episode_id, indexerid, indexer, name, description, subtitles, "
+                        "subtitles_searchcount, subtitles_lastsearch, airdate, hasnfo, hastbn, status, location, file_size, "
+                        "release_name, is_proper, showid, season, episode, absolute_number, version, release_group, last_update_indexer) VALUES "
+                        "((SELECT episode_id FROM tv_episodes WHERE showid = ? AND season = ? AND episode = ?)"
+                        ",?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?);"
+                    ),
                     [
                         self.show.indexerid,
                         self.season,
@@ -2063,6 +2747,7 @@ class TVEpisode(object):
                         self.absolute_number,
                         self.version,
                         self.release_group,
+                        int(self.last_update_indexer or 0),
                     ],
                 ]
         except OperationalError as error:
@@ -2098,6 +2783,7 @@ class TVEpisode(object):
             "absolute_number": self.absolute_number,
             "version": self.version,
             "release_group": self.release_group,
+            "last_update_indexer": int(self.last_update_indexer or 0),
         }
 
         control_value_dict = {"showid": self.show.indexerid, "season": self.season, "episode": self.episode}
@@ -2133,7 +2819,7 @@ class TVEpisode(object):
         Returns: A string representing the episode's name and season/ep numbers
         """
 
-        if self.show.anime and not self.show.scene:
+        if uses_absolute_numbering(self.show) and not self.show.scene:
             return self.naming_pattern("%SN - %AB - %EN")
         elif self.show.air_by_date:
             return self.naming_pattern("%SN - %AD - %EN")
@@ -2178,7 +2864,7 @@ class TVEpisode(object):
 
         return good_name
 
-    def replace_map(self):
+    def replace_map(self, pattern=None):
         """
         Generates a replacement map for this episode which maps all possible custom naming patterns to the correct
         value for this episode.
@@ -2248,11 +2934,10 @@ class TVEpisode(object):
             release_grp["location"] = release_group(self.show, self.location)
             if not release_grp["location"]:
                 del release_grp["location"]
-        if hasattr(self, "_release_group"):  # from the release group field in db
-            release_grp["database"] = self._release_group.strip(".- []{}")
-            if not release_grp["database"]:
-                del release_grp["database"]
-        if hasattr(self, "release_name"):  # from the release name field in db
+        stored_release_group = (self.release_group or "").strip(".- []{}")
+        if stored_release_group:
+            release_grp["database"] = stored_release_group
+        if hasattr(self, "release_name"):
             release_grp["release_name"] = release_group(self.show, self.release_name)
             if not release_grp["release_name"]:
                 del release_grp["release_name"]
@@ -2267,9 +2952,15 @@ class TVEpisode(object):
         else:
             relgrp = "SICKCHILL"
 
-        # try to get the release encoder to comply with scene naming standards
-        encoder = Quality.sceneQualityFromName(self.release_name.replace(release_grp[relgrp], ""), episode_quality)
-        if encoder:
+        # Scene Quality (%SQN) encoder: prefer libmediainfo from the real file, else the release name.
+        name_for_codec = (self.release_name or "").replace(release_grp[relgrp], "")
+        uses_scene_quality = bool(pattern and re.search(r"%SQ([._]?N)", pattern, flags=re.IGNORECASE))
+        if uses_scene_quality and not getattr(self, "is_naming_sample", False):
+            media_file = getattr(self, "_naming_media_file", None) or self.location
+            encoder = Quality.sceneQualityFromFile(media_file, episode_quality, name_for_codec)
+        else:
+            encoder = Quality.sceneQualityFromName(name_for_codec, episode_quality)
+        if encoder and not getattr(self, "is_naming_sample", False):
             logger.debug(f"Found codec for '{show_name}: {ep_name}'.")
 
         return {
@@ -2308,9 +2999,9 @@ class TVEpisode(object):
             "%Y": str(self.airdate.year) if self.airdate else "",
             "%M": str(self.airdate.month) if self.airdate else "",
             "%D": str(self.airdate.day) if self.airdate else "",
-            "%CY": str(datetime.date.today().year) if self.airdate else "",
-            "%CM": str(datetime.date.today().month) if self.airdate else "",
-            "%CD": str(datetime.date.today().day) if self.airdate else "",
+            "%CY": str(sc_today().year) if self.airdate else "",
+            "%CM": str(sc_today().month) if self.airdate else "",
+            "%CD": str(sc_today().day) if self.airdate else "",
             "%0M": f"{int(self.airdate.month):02d}" if self.airdate else "",
             "%0D": f"{int(self.airdate.day):02d}" if self.airdate else "",
             "%RT": "PROPER" if self.is_proper else "",
@@ -2348,15 +3039,13 @@ class TVEpisode(object):
         else:
             anime_type = 3
 
-        replace_map = self.replace_map()
+        replace_map = self.replace_map(pattern)
 
         result_name = pattern
 
-        # if there's no release group in the db, let the user know we replaced it
-        if replace_map["%RG"] and replace_map["%RG"] != "SICKCHILL":
-            if not self._release_group:
-                logger.debug(f"Episode has no release group, replacing it with '{replace_map['%RG']}'")
-                self._release_group = replace_map["%RG"]  # if release_group is not in the db, put it there
+        # Fallback for %RG only; pretty_name() must not persist a group parsed from location.
+        if replace_map["%RG"] and replace_map["%RG"] != "SICKCHILL" and not (self.release_group or "").strip():
+            logger.debug(f"Episode has no release group, replacing it with '{replace_map['%RG']}'")
 
         # if there's no release name then replace it with a reasonable facsimile
         if not replace_map["%RN"]:
@@ -2392,8 +3081,8 @@ class TVEpisode(object):
             ep_only_regex = r"(E?%0?E(?![._]?N))"
 
             # try the normal way
-            season_ep_match = re.search(season_ep_regex, cur_name_group, re.I | re.X)
-            ep_only_match = re.search(ep_only_regex, cur_name_group, re.I | re.X)
+            season_ep_match = re.search(season_ep_regex, cur_name_group, re.IGNORECASE | re.VERBOSE)
+            ep_only_match = re.search(ep_only_regex, cur_name_group, re.IGNORECASE | re.VERBOSE)
 
             # if we have a season and episode then collect the necessary data
             if season_ep_match:
@@ -2482,7 +3171,8 @@ class TVEpisode(object):
 
         result_name = self.format_string(result_name, replace_map)
 
-        logger.debug(f"formatting pattern: {pattern} -> {result_name}")
+        if not getattr(self, "is_naming_sample", False):
+            logger.debug(f"formatting pattern: {pattern} -> {result_name}")
 
         return result_name
 
@@ -2572,7 +3262,6 @@ class TVEpisode(object):
         current_path = absolute_current_path_no_ext
 
         if absolute_current_path_no_ext.startswith(self.show.location):
-            # noinspection IncorrectFormatting
             current_path = absolute_current_path_no_ext[len(self.show.location) :]
 
         logger.debug(f"Renaming/moving episode from the base path {self.location} to {absolute_proper_path}")
@@ -2595,6 +3284,12 @@ class TVEpisode(object):
 
         # move the ep file
         result = helpers.rename_ep_file(self.location, absolute_proper_path, absolute_current_path_no_ext_length)
+
+        derived_release_group = ""
+        if result and not (self.release_group or "").strip() and not (self.release_name or "").strip():
+            candidate = (self.replace_map().get("%RG") or "").strip(".- []{}")
+            if candidate and candidate != "SICKCHILL":
+                derived_release_group = candidate
 
         # move related files
         for cur_related_file in related_files:
@@ -2620,8 +3315,12 @@ class TVEpisode(object):
         with self.lock:
             if result:
                 self.location = absolute_proper_path + file_ext
+                if derived_release_group:
+                    self.release_group = derived_release_group
                 for relEp in self.related_episodes:
                     relEp.location = absolute_proper_path + file_ext
+                    if derived_release_group and not (relEp.release_group or "").strip() and not (relEp.release_name or "").strip():
+                        relEp.release_group = derived_release_group
 
         # in case something changed with the metadata just do a quick check
         for curEp in [self] + self.related_episodes:
@@ -2658,7 +3357,7 @@ class TVEpisode(object):
             if settings.FILE_TIMESTAMP_TIMEZONE == "local":
                 airdatetime = airdatetime.astimezone(network_timezones.sc_timezone)
 
-            file_mtime = datetime.datetime.fromtimestamp(os.path.getmtime(self.location)).replace(tzinfo=airdatetime.tzinfo)
+            file_mtime = datetime.datetime.fromtimestamp(os.path.getmtime(self.location), tz=airdatetime.tzinfo)
 
             if file_mtime != airdatetime:
                 # Get airdatetime, remove tm_isdst and set to -1 unknown for autofill by mktime

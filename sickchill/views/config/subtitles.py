@@ -1,12 +1,12 @@
 import os
 
-from tornado.web import addslash
-
 import sickchill.start
 from sickchill import settings
-from sickchill.oldbeard import config, filters, subtitles as subtitle_module, ui
+from sickchill.helper import config, filters, ui
+from sickchill.show import subtitles as subtitle_module
 from sickchill.views.common import PageTemplate
 from sickchill.views.config.index import Config
+from sickchill.views.http import addslash
 from sickchill.views.routes import Route
 
 
@@ -14,7 +14,7 @@ from sickchill.views.routes import Route
 class ConfigSubtitles(Config):
     @addslash
     def index(self):
-        t = PageTemplate(rh=self, filename="config_subtitles.mako")
+        t = PageTemplate(rh=self, filename="config_subtitles.html")
 
         return t.render(
             submenu=self.ConfigMenu(),
@@ -41,6 +41,7 @@ class ConfigSubtitles(Config):
         settings.SUBTITLES_HISTORY = config.checkbox_to_value(self.get_body_argument("subtitles_history", default=None))
         settings.EMBEDDED_SUBTITLES_ALL = config.checkbox_to_value(self.get_body_argument("embedded_subtitles_all", default=None))
         settings.SUBTITLES_HEARING_IMPAIRED = config.checkbox_to_value(self.get_body_argument("subtitles_hearing_impaired", default=None))
+        settings.SUBTITLES_FOREIGN_ONLY = config.checkbox_to_value(self.get_body_argument("subtitles_foreign_only", default=None))
         settings.SUBTITLES_MULTI = config.checkbox_to_value(self.get_body_argument("subtitles_multi", default=None))
         settings.SUBTITLES_KEEP_ONLY_WANTED = config.checkbox_to_value(self.get_body_argument("subtitles_keep_only_wanted", default=None))
         settings.SUBTITLES_EXTRA_SCRIPTS = [x.strip() for x in subtitles_extra_scripts.split("|") if x.strip()]
@@ -63,13 +64,17 @@ class ConfigSubtitles(Config):
         settings.ITASA_PASS = filters.unhide(settings.ITASA_PASS, self.get_body_argument("itasa_pass", default="")) or ""
         settings.OPENSUBTITLES_USER = self.get_body_argument("opensubtitles_user", default="")
         settings.OPENSUBTITLES_PASS = filters.unhide(settings.OPENSUBTITLES_PASS, self.get_body_argument("opensubtitles_pass", default=""))
+        settings.OPENSUBTITLESCOM_USER = self.get_body_argument("opensubtitlescom_user", default="")
+        settings.OPENSUBTITLESCOM_PASS = filters.unhide(settings.OPENSUBTITLESCOM_PASS, self.get_body_argument("opensubtitlescom_pass", default=""))
+
         settings.SUBSCENTER_USER = self.get_body_argument("subscenter_user", default="")
         settings.SUBSCENTER_PASS = filters.unhide(settings.SUBSCENTER_PASS, self.get_body_argument("subscenter_pass", default=""))
 
+        self.log_configuration_save("Subtitles Settings")
         sickchill.start.save_config()
         # Reset provider pool so next time we use the newest settings
         subtitle_module.SubtitleProviderPool().reset()
 
         ui.notifications.message(_("Configuration Saved"), os.path.join(settings.CONFIG_FILE))
 
-        return self.redirect("/config/subtitles/")
+        return self.config_save_response("/config/subtitles/")

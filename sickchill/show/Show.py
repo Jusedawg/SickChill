@@ -1,13 +1,17 @@
-from datetime import date
 from typing import TYPE_CHECKING, Union
 
 from sickchill import settings
-from sickchill.helper.exceptions import CantRefreshShowException, CantRemoveShowException, CantUpdateShowException, MultipleShowObjectsException
-from sickchill.oldbeard.common import Quality, SKIPPED, WANTED
-from sickchill.oldbeard.db import DBConnection
+from sickchill.common import SKIPPED, WANTED, Quality
+from sickchill.db import DBConnection
+from sickchill.helper.exceptions import MultipleShowObjectsException
 
 if TYPE_CHECKING:
     from sickchill.tv import TVShow
+
+
+def _status_in(statuses):
+    values = [int(status) for status in statuses]
+    return "(" + ",".join("?" * len(values)) + ")", values
 
 
 class Show(object):
@@ -78,21 +82,55 @@ class Show(object):
 
     @staticmethod
     def overall_stats() -> dict:
+        from sickchill.helper.network_timezones import sc_today
+
         db = DBConnection()
         shows = settings.show_list
-        today = date.today().toordinal()
+        today = sc_today().toordinal()
 
         downloaded_status = Quality.DOWNLOADED + Quality.ARCHIVED
         snatched_status = Quality.SNATCHED + Quality.SNATCHED_PROPER + Quality.SNATCHED_BEST
         total_status = [SKIPPED, WANTED]
 
-        results = db.select("SELECT airdate, status FROM tv_episodes WHERE season > 0 AND episode > 0 AND airdate > 1")
+        downloaded_sql, downloaded_args = _status_in(downloaded_status)
+        snatched_sql, snatched_args = _status_in(snatched_status)
+        backlog_sql, backlog_args = _status_in(total_status)
+        # Downloaded wins over snatched, matching the previous if/elif scan.
+        # Total still excludes FAILED. Home per-show totals include it.
+        sql = f"""
+            SELECT
+                COALESCE(SUM(CASE WHEN status IN {downloaded_sql} THEN 1 ELSE 0 END), 0) AS downloaded,
+                COALESCE(SUM(CASE WHEN status NOT IN {downloaded_sql} AND status IN {snatched_sql} THEN 1 ELSE 0 END), 0) AS snatched,
+                COALESCE(SUM(CASE
+                    WHEN status IN {downloaded_sql} THEN 1
+                    WHEN status IN {snatched_sql} THEN 1
+                    WHEN airdate <= ? AND status IN {backlog_sql} THEN 1
+                    ELSE 0
+                END), 0) AS total
+            FROM tv_episodes
+            WHERE season > 0 AND episode > 0 AND airdate > 1
+        """
+        args = [
+            *downloaded_args,
+            *downloaded_args,
+            *snatched_args,
+            *downloaded_args,
+            *snatched_args,
+            today,
+            *backlog_args,
+        ]
+        row = db.select(sql, args)
+        downloaded = snatched = total = 0
+        if row:
+            downloaded = int(row[0]["downloaded"] or 0)
+            snatched = int(row[0]["snatched"] or 0)
+            total = int(row[0]["total"] or 0)
 
-        stats = {
+        return {
             "episodes": {
-                "downloaded": 0,
-                "snatched": 0,
-                "total": 0,
+                "downloaded": downloaded,
+                "snatched": snatched,
+                "total": total,
             },
             "shows": {
                 "active": len([show for show in shows if show.paused == 0 and show.status == "Continuing"]),
@@ -100,20 +138,8 @@ class Show(object):
             },
         }
 
-        for result in results:
-            if result["status"] in downloaded_status:
-                stats["episodes"]["downloaded"] += 1
-                stats["episodes"]["total"] += 1
-            elif result["status"] in snatched_status:
-                stats["episodes"]["snatched"] += 1
-                stats["episodes"]["total"] += 1
-            elif result["airdate"] <= today and result["status"] in total_status:
-                stats["episodes"]["total"] += 1
-
-        return stats
-
     @staticmethod
-    def validate_indexer_id(show_or_id: Union["TVShow", str, int], show_list: list = None) -> (Union[str, None], Union["TVShow", None]):
+    def validate_indexer_id(show_or_id: Union["TVShow", str, int], show_list: list | None = None) -> (Union[str, None], Union["TVShow", None]):
         """
         Check that the provided indexer_id is valid and corresponds with a known show
         :param show_or_id: The indexer id or object to check
@@ -140,6 +166,9 @@ class Show(object):
         except MultipleShowObjectsException:
             return "Unable to find the specified show", None
 
+        if show is None:
+            return "Unable to find the specified show", None
+
         return None, show
 
     @staticmethod
@@ -157,57 +186,40 @@ class Show(object):
         if error is not None:
             return error, show
 
-        if pause is None:
-            show.paused = not show.paused
-        else:
-            show.paused = pause
-
-        show.save_to_db()
-
-        return None, show
+        return show.pause(pause=pause)
 
     @staticmethod
-    def refresh(show_or_id: Union[int, str, "TVShow"], force: bool = False) -> (Union[str, None], Union["TVShow", None]):
+    def refresh(show_or_id: Union[int, str, "TVShow"], force: bool = False, front: bool = False) -> (Union[str, None], Union["TVShow", None]):
         """
-        Try to refresh a show
-        :param force: Force refresh
-        :param show_or_id: The unique id or object of the show to refresh
-        :return: A tuple containing:
-         - an error message if the show could not be refreshed, ``None`` otherwise
-         - the show object that was refreshed, if it exists, ``None`` otherwise
+        Refresh a show moved to tv.py
+        :param show_or_id: The unique id or object of the show to refresh. force: Force refresh
+        :param force: to purposely refresh the show
+        :param front: Prefer USER priority for UI-triggered refreshes
         """
 
         error, show = Show.validate_indexer_id(show_or_id)
         if error is not None:
             return error, show
 
-        try:
-            settings.showQueueScheduler.action.refresh_show(show, force)
-        except CantRefreshShowException as exception:
-            return str(exception), show
-
-        return None, show
+        # Delegate to the instance method
+        return show.refresh(force=force, front=front)
 
     @staticmethod
-    def update(show_or_id: Union[int, str, "TVShow"], force: bool = False) -> (Union[str, None], Union["TVShow", None]):
+    def update(show_or_id: Union[int, str, "TVShow"], force: bool = False, front: bool = False) -> (Union[str, None], Union["TVShow", None]):
         """
-        Try to delete a show
-        :param show_or_id: The unique id or object of the show to delete
+        Queue a show update from the indexer.
+        :param show_or_id: The unique id or object of the show to update
         :param force: Force update
+        :param front: Prefer USER priority for UI-triggered updates
         :return: A tuple containing:
-         - an error message if the show could not be deleted, ``None`` otherwise
-         - the show object that was deleted, if it exists, ``None`` otherwise
+         - an error message if the show could not be updated, ``None`` otherwise
+         - the show object, if it exists, ``None`` otherwise
         """
         error, show = Show.validate_indexer_id(show_or_id)
         if error is not None:
             return error, show
 
-        try:
-            settings.showQueueScheduler.action.update_show(show, bool(force))
-        except CantUpdateShowException as exception:
-            return str(exception), show
-
-        return None, show
+        return show.update(force=force, front=front)
 
     @staticmethod
     def delete(show_or_id: Union[int, str, "TVShow"], remove_files: bool = False) -> (Union[str, None], Union["TVShow", None]):
@@ -223,9 +235,4 @@ class Show(object):
         if error is not None:
             return error, show
 
-        try:
-            settings.showQueueScheduler.action.remove_show(show, bool(remove_files))
-        except CantRemoveShowException as exception:
-            return str(exception), show
-
-        return None, show
+        return show.delete(remove_files=remove_files)

@@ -3,9 +3,10 @@ import os.path
 import sys
 
 import servicemanager
-import SickChill
 import win32service
 import win32serviceutil
+
+import SickChill
 
 
 class SickChillService(win32serviceutil.ServiceFramework):
@@ -34,11 +35,8 @@ class SickChillService(win32serviceutil.ServiceFramework):
 
 
 if __name__ == "__main__":
-    # noinspection PyBroadException
     try:
         if len(sys.argv) == 1:
-            import win32traceutil
-
             servicemanager.Initialize()
             servicemanager.PrepareToHostSingle(SickChillService)
             servicemanager.StartServiceCtrlDispatcher()

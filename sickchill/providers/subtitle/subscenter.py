@@ -4,16 +4,17 @@ import json
 import logging
 import zipfile
 from collections import defaultdict
+from typing import ClassVar
 
 from babelfish import Language
 from guessit import guessit
 from requests import Session
 from subliminal import __short_version__
-from subliminal.cache import region, SHOW_EXPIRATION_TIME
+from subliminal.cache import SHOW_EXPIRATION_TIME, region
 from subliminal.exceptions import AuthenticationError, ConfigurationError, ProviderError
 from subliminal.matches import guess_matches
 from subliminal.providers import ParserBeautifulSoup, Provider
-from subliminal.subtitle import fix_line_ending, Subtitle
+from subliminal.subtitle import Subtitle, fix_line_ending
 from subliminal.utils import sanitize
 from subliminal.video import Episode, Movie
 
@@ -28,12 +29,11 @@ class SubsCenterSubtitle(Subtitle):
     def __init__(
         self, language, hearing_impaired, page_link, series, season, episode, title, subtitle_id, subtitle_key, subtitle_version, downloaded, releases
     ):
-        super().__init__(language, hearing_impaired, page_link)
+        super().__init__(language, subtitle_id=str(subtitle_id), hearing_impaired=hearing_impaired, page_link=page_link)
         self.series = series
         self.season = season
         self.episode = episode
         self.title = title
-        self.subtitle_id = subtitle_id
         self.subtitle_key = subtitle_key
         self.subtitle_version = subtitle_version
         self.downloaded = downloaded
@@ -76,7 +76,7 @@ class SubsCenterSubtitle(Subtitle):
 class SubsCenterProvider(Provider):
     """SubsCenter Provider."""
 
-    languages = {Language.fromalpha2(l) for l in ["he"]}
+    languages: ClassVar[set[Language]] = {Language.fromalpha2(lang) for lang in ["he"]}
     server_url = "http://www.subscenter.info/he/"
 
     def __init__(self, username=None, password=None):
@@ -137,7 +137,7 @@ class SubsCenterProvider(Provider):
         r.raise_for_status()
 
         # check for redirections
-        if r.history and all([h.status_code == 302 for h in r.history]):
+        if r.history and all(h.status_code == 302 for h in r.history):
             logger.debug("Redirected to the subtitles page")
             links = [r.url]
         else:
@@ -185,7 +185,7 @@ class SubsCenterProvider(Provider):
         subtitles = {}
         for language_code, language_data in results.items():
             for quality_data in language_data.values():
-                for quality, subtitles_data in quality_data.items():
+                for subtitles_data in quality_data.values():
                     for subtitle_item in subtitles_data.values():
                         # read the item
                         language = Language.fromalpha2(language_code)

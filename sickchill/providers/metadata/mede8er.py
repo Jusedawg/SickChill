@@ -4,8 +4,9 @@ from xml.etree import ElementTree
 
 import sickchill
 from sickchill import logger
+from sickchill.helper import helpers
 from sickchill.helper.common import dateFormat, replace_extension
-from sickchill.oldbeard import helpers
+from sickchill.helper.network_timezones import sc_timezone
 from sickchill.providers.metadata import mediabrowser
 
 
@@ -113,7 +114,9 @@ class Mede8erMetadata(mediabrowser.MediaBrowserMetadata):
 
         if getattr(indexer_show, "firstAired", None):
             try:
-                year_text = str(datetime.datetime.strptime(indexer_show.firstAired, dateFormat).year)
+                year_text = str(
+                    datetime.datetime.strptime(indexer_show.firstAired, dateFormat).replace(tzinfo=sc_timezone).year
+                )  # satisfy the naive-datetime lint rule
                 if year_text:
                     year_element = ElementTree.SubElement(tv_node, "year")
                     year_element.text = year_text
@@ -153,7 +156,7 @@ class Mede8erMetadata(mediabrowser.MediaBrowserMetadata):
 
         if getattr(indexer_show, "runtime", None):
             runtime_element = ElementTree.SubElement(tv_node, "runtime")
-            runtime_element.text = indexer_show.runtime
+            runtime_element.text = str(indexer_show.runtime)
 
         indexer_show_actors = show_obj.idxr.actors(indexer_show)
         if indexer_show_actors:
@@ -194,8 +197,7 @@ class Mede8erMetadata(mediabrowser.MediaBrowserMetadata):
             indexer_episode = current_episode.idxr.episode(current_episode)
             if not indexer_episode:
                 logger.info(
-                    "Metadata writer is unable to find episode {0:d}x{1:d} of {2} on {3}..."
-                    "has it been removed? Should I delete from db?".format(
+                    "Metadata writer is unable to find episode {0:d}x{1:d} of {2} on {3}...has it been removed? Should I delete from db?".format(
                         current_episode.season, current_episode.episode, current_episode.show.name, episode_object.idxr.name
                     )
                 )
@@ -224,7 +226,9 @@ class Mede8erMetadata(mediabrowser.MediaBrowserMetadata):
 
                 if getattr(indexer_show, "firstAired", None):
                     try:
-                        year_text = str(datetime.datetime.strptime(indexer_show.firstAired, dateFormat).year)
+                        year_text = str(
+                            datetime.datetime.strptime(indexer_show.firstAired, dateFormat).replace(tzinfo=sc_timezone).year
+                        )  # satisfy the naive-datetime lint rule
                         if year_text:
                             year_element = ElementTree.SubElement(episode, "year")
                             year_element.text = year_text
@@ -318,10 +322,8 @@ class Mede8erMetadata(mediabrowser.MediaBrowserMetadata):
 
             logger.debug("Writing show nfo file to " + nfo_file_path)
 
-            nfo_file = open(nfo_file_path, "wb")
-
-            data.write(nfo_file, encoding="utf-8", xml_declaration=True)
-            nfo_file.close()
+            with open(nfo_file_path, "wb") as nfo_file:
+                data.write(nfo_file, encoding="utf-8", xml_declaration=True)
             helpers.chmodAsParent(nfo_file_path)
         except IOError as error:
             logger.error(f"Unable to write file to {nfo_file_path} - are you sure the folder is writable? {error}")
@@ -362,10 +364,8 @@ class Mede8erMetadata(mediabrowser.MediaBrowserMetadata):
 
             logger.debug("Writing episode nfo file to " + nfo_file_path)
 
-            nfo_file = open(nfo_file_path, "wb")
-
-            data.write(nfo_file, encoding="utf-8", xml_declaration=True)
-            nfo_file.close()
+            with open(nfo_file_path, "wb") as nfo_file:
+                data.write(nfo_file, encoding="utf-8", xml_declaration=True)
             helpers.chmodAsParent(nfo_file_path)
         except IOError as error:
             logger.error(f"Unable to write file to {nfo_file_path} - are you sure the folder is writable? {error}")

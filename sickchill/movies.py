@@ -3,17 +3,17 @@ import json
 import logging
 import threading
 
-import imdb
 import tmdbsimple
-from imdb.parser.http.piculet import Path, Rule
-from sqlalchemy import create_engine
+from sqlalchemy import create_engine, event
 from sqlalchemy.orm import Session
 from tmdbsimple import movies, search
 
 from sickchill import settings
-from sickchill.oldbeard.databases import movie
-from sickchill.oldbeard.db import db_cons, db_full_path, db_locks
+from sickchill.databases import movie
+from sickchill.db import configure_sqlite_connection, db_cons, db_full_path, db_locks
+from sickchill.helper.network_timezones import sc_timezone
 
+# TODO: Wire IMDb title lookup through sickchill.show.indexers.imdb_api.
 logger = logging.getLogger("sickchill.movie")
 
 
@@ -25,13 +25,17 @@ class MovieList:
         self.full_path = db_full_path(self.filename)
 
         if self.filename not in db_cons or not db_cons[self.filename]:
-            movie.Session.configure(
-                bind=create_engine(
-                    f"sqlite:///{self.full_path}",
-                    connect_args={"check_same_thread": False},
-                    json_serializer=lambda obj: json.dumps(obj, ensure_ascii=False),
-                )
+            engine = create_engine(
+                f"sqlite:///{self.full_path}",
+                connect_args={"check_same_thread": False},
+                json_serializer=lambda obj: json.dumps(obj, ensure_ascii=False),
             )
+
+            @event.listens_for(engine, "connect")
+            def _configure_movie_connection(dbapi_connection, _connection_record):
+                configure_sqlite_connection(dbapi_connection, self.full_path, self.filename)
+
+            movie.Session.configure(bind=engine)
             self.session: Session = movie.Session()
             movie.Base.metadata.create_all(self.session.bind, checkfirst=True)
 
@@ -40,13 +44,13 @@ class MovieList:
         else:
             self.session: Session = db_cons[self.filename]
 
-        self.imdb = imdb.IMDb()
-        try:
-            self.imdb.topBottomProxy.moviemeter100_parser.rules[0].extractor.rules.append(
-                Rule(key="cover url", extractor=Path('./td[@class="posterColumn"]/a/img/@src'))
-            )
-        except:
-            pass
+        # self.imdb = imdb.IMDb()
+        # try:
+        #     self.imdb.topBottomProxy.moviemeter100_parser.rules[0].extractor.rules.append(
+        #         Rule(key="cover url", extractor=Path('./td[@class="posterColumn"]/a/img/@src'))
+        #     )
+        # except:
+        #     pass
 
     def __iter__(self):
         for item in self.query.all():
@@ -121,7 +125,9 @@ class MovieList:
                 instance.name = tmdb_object["title"]
 
         if tmdb_object["release_date"]:
-            instance.date = datetime.datetime.strptime(tmdb_object["release_date"], "%Y-%m-%d").date()
+            instance.date = (
+                datetime.datetime.strptime(tmdb_object["release_date"], "%Y-%m-%d").replace(tzinfo=sc_timezone).date
+            )  # satisfy the naive-datetime lint rule()
 
         instance.language = tmdb_object["original_language"] or language
 
@@ -139,7 +145,7 @@ class MovieList:
         def add_tmdb_genres():
             for genre in tmdb_object["genres"]:
                 if genre["name"] not in imdb_genres:
-                    logger.debug(f'Adding tmdb genre {genre["name"]}')
+                    logger.debug(f"Adding tmdb genre {genre['name']}")
                     tmdb_data.genres.append(movie.Genres(pk=genre["name"]))
             instance.indexer_data.append(tmdb_data)
 

@@ -1,15 +1,15 @@
+import os
 import platform
 import re
 import uuid
-import os
 from fnmatch import fnmatch
 from os import PathLike
 from pathlib import Path
 from typing import Union
+from urllib.parse import parse_qs, unquote, unquote_plus, urlparse
 
 import appdirs
 import rarfile
-import validators
 
 from sickchill import settings
 from sickchill.init_helpers import get_current_version
@@ -126,6 +126,7 @@ MEDIA_EXTENSIONS = [
 ]
 
 SUBTITLE_EXTENSIONS = ["ass", "idx", "srt", "ssa", "sub"]
+BLOCKED_SEARCH_EXTENSIONS = frozenset({"exe"})
 timeFormat = "%A %I:%M %p"
 
 
@@ -144,7 +145,9 @@ def http_code_description(http_code):
     return description
 
 
-def get_extension(path: Union[Path, PathLike, str] = None, lower: bool = False) -> str:
+def get_extension(path: Union[Path, PathLike, str] | None = None, lower: bool = False) -> str:
+    if path is None:
+        return ""
     path = Path(path)
     result = path.suffix.lstrip(".")
     if lower:
@@ -153,12 +156,53 @@ def get_extension(path: Union[Path, PathLike, str] = None, lower: bool = False) 
     return result
 
 
-def is_sync_file(filename: Union[Path, PathLike, str] = None) -> bool:
+def _search_result_filename(value: Union[Path, PathLike, str] | None = None) -> str:
+    """Return a filename-like string from a release title or download URL."""
+    if value is None or not isinstance(value, (str, PathLike)):
+        return ""
+    text = str(value).strip()
+    if not text:
+        return ""
+    if text.lower().startswith("magnet:"):
+        query = text.split("?", 1)[-1] if "?" in text else ""
+        display_names = parse_qs(query, keep_blank_values=False).get("dn", [])
+        if not display_names:
+            return ""
+        text = unquote_plus(display_names[0])
+    else:
+        try:
+            parsed = urlparse(text)
+        except ValueError:
+            text = unquote(text.split("#", 1)[0].split("?", 1)[0])
+        else:
+            if parsed.scheme in {"http", "https", "ftp"}:
+                text = unquote(parsed.path)
+            else:
+                text = unquote(text.split("#", 1)[0].split("?", 1)[0])
+    return text.rstrip("/\\").rsplit("/", 1)[-1].rsplit("\\", 1)[-1]
+
+
+def is_blocked_search_result(name: Union[Path, PathLike, str] | None = None, url: Union[Path, PathLike, str] | None = None) -> bool:
+    """
+    True when a provider hit is a blocked executable (``.exe``) rather than a video, torrent, or nzb.
+
+    Checks the release title and the download URL, including magnet ``dn=``.
+    """
+    for candidate in (name, url):
+        filename = _search_result_filename(candidate)
+        if filename and get_extension(filename, lower=True) in BLOCKED_SEARCH_EXTENSIONS:
+            return True
+    return False
+
+
+def is_sync_file(filename: Union[Path, PathLike, str] | None = None) -> bool:
     """
     Check if the provided ``filename`` is a sync file, based on its name.
     :param filename: The filename to check
     :return: ``True`` if the ``filename`` is a sync file, ``False`` otherwise
     """
+    if filename is None:
+        return False
     sync_extensions = settings.SYNC_FILES.split(",")
     return (
         filename.startswith(".syncthing")
@@ -167,12 +211,14 @@ def is_sync_file(filename: Union[Path, PathLike, str] = None) -> bool:
     )
 
 
-def is_torrent_or_nzb_file(filename: Union[Path, PathLike, str] = None) -> bool:
+def is_torrent_or_nzb_file(filename: Union[Path, PathLike, str] | None = None) -> bool:
     """
     Check if the provided ``filename`` is a NZB file or a torrent file, based on its extension.
     :param filename: The filename to check
     :return: ``True`` if the ``filename`` is a NZB file or a torrent file, ``False`` otherwise
     """
+    if filename is None:
+        return False
     return get_extension(filename, lower=True) in ("nzb", "torrent")
 
 
@@ -190,11 +236,11 @@ def is_media_file(filename):
     is_rar = is_rar_file(filename)
 
     path = Path(filename)
-    if re.search(r"(^|[\W_])(?<!shomin.)(sample\d*)[\W_]", path.name, re.I):
+    if re.search(r"(^|[\W_])(?<!shomin.)(sample\d*)[\W_]", path.name, re.IGNORECASE):
         return False
 
     # ignore RARBG release intro
-    if re.search(r"^RARBG\.(\w+\.)?(mp4|avi|txt)$", path.name, re.I):
+    if re.search(r"^RARBG\.(\w+\.)?(mp4|avi|txt)$", path.name, re.IGNORECASE):
         return False
 
     # ignore Kodi tvshow trailers
@@ -205,7 +251,7 @@ def is_media_file(filename):
     if path.name.startswith("._"):
         return False
 
-    if re.search("extras?$", path.name, re.I):
+    if re.search("extras?$", path.name, re.IGNORECASE):
         return False
 
     return (get_extension(path, lower=True) in MEDIA_EXTENSIONS) or (is_rar and settings.UNPACK == settings.UNPACK_PROCESS_INTACT)
@@ -290,7 +336,7 @@ def convert_size(size, default=None, use_decimal=False, **kwargs):
             scalar, units = size_tuple[0], size_tuple[1:]
             units = units[0].upper() if units else default_units
         else:
-            regex_scalar = re.search(r"([\d. ]+)", size, re.I)
+            regex_scalar = re.search(r"([\d. ]+)", size, re.IGNORECASE)
             scalar = regex_scalar.group() if regex_scalar else -1
             units = size.strip(scalar) if scalar != -1 else "B"
 
@@ -375,15 +421,20 @@ def sanitize_filename(filename):
 
 
 def valid_url(url):
+    """Return True if ``url`` is an http(s) URL with a host.
+
+    Accepts Docker/LAN hostnames that have no public TLD.
+    """
+    if not url or not isinstance(url, str):
+        return False
     try:
-        valid = validators.url(url)
-    except validators.utils.ValidationError:
-        valid = False  # ValidationError isn't an exception so doesn't actually get here
-
-    if not valid:
-        valid = False  # if ValidationError in response set to False
-
-    return valid
+        parts = urlparse(url.strip())
+        _ = parts.port
+    except ValueError:
+        return False
+    if parts.scheme not in ("http", "https"):
+        return False
+    return bool(parts.netloc and parts.hostname)
 
 
 def try_int(candidate, default_value=0) -> int:
@@ -430,17 +481,75 @@ def episode_num(season=None, episode=None, **kwargs):
         if numbering == "standard":
             if season is not None and episode is not None:
                 return f"S{season:02}E{episode:02}"
-        elif numbering == "absolute":
-            if episode is None:
-                return f"{season:03}"
+        elif numbering == "absolute" and episode is None:
+            return f"{season:03}"
 
 
 def choose_data_dir(program_dir) -> Path:
+    """Return the data directory that already holds this install's config.
+
+    Candidates are the folder beside the program, ``~/sickchill``, then the XDG
+    config directory. ``config.ini`` is checked before any database, so a stray
+    ``sickchill.db`` in the source tree does not hide ``~/.config/sickchill``.
+    """
     old_data_dir = Path(program_dir).parent
     old_profile_path = Path.home().joinpath("sickchill")
     proper_data_dir = Path(appdirs.user_config_dir(appname="sickchill"))
-    for location in [old_data_dir, old_profile_path, proper_data_dir]:
-        for check in ["sickbeard.db", "sickchill.db", "config.ini"]:
+    locations = [old_data_dir, old_profile_path, proper_data_dir]
+    for location in locations:
+        if os.access(location.joinpath("config.ini"), os.R_OK):
+            return location.resolve()
+    for location in locations:
+        for check in ("sickbeard.db", "sickchill.db"):
             if os.access(location.joinpath(check), os.R_OK):
                 return location.resolve()
     return proper_data_dir.resolve()
+
+
+def is_safe_internal_redirect(url: str | None) -> bool:
+    """
+    Return True if ``url`` is a same-site absolute path safe for redirect.
+
+    Rejects schemes, netlocs, protocol-relative URLs, and backslashes (including
+    encoded forms such as ``/%5C%5Cattacker.example``). Independent of WEB_ROOT.
+    """
+    from urllib.parse import unquote, urlparse
+
+    if not url or not isinstance(url, str):
+        return False
+
+    decoded = url
+    for _ in range(5):
+        nxt = unquote(decoded)
+        if nxt == decoded:
+            break
+        decoded = nxt
+
+    if "\\" in decoded:
+        return False
+    if not decoded.startswith("/") or decoded.startswith("//"):
+        return False
+
+    parsed = urlparse(decoded)
+    if parsed.scheme or parsed.netloc:
+        return False
+
+    return "://" not in decoded
+
+
+def resolve_safe_redirect(next_url: str | None, referer: str, request_host: str, default_page: str) -> str:
+    """
+    Choose a safe redirect target: validated ``next`` query, else same-host referer path,
+    else ``/{default_page}/``.
+    """
+    from urllib.parse import urlparse
+
+    if is_safe_internal_redirect(next_url):
+        return next_url
+
+    parsed = urlparse(referer or "")
+    referer_path = parsed.path + (("?" + parsed.query) if parsed.query else "")
+    if parsed.netloc == request_host and is_safe_internal_redirect(referer_path):
+        return referer_path
+
+    return f"/{default_page.strip('/')}/"

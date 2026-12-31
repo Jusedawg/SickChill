@@ -1,3 +1,117 @@
+### 2026.12.24
+
+[full changelog](https://github.com/SickChill/SickChill/compare/2026.12.12...2026.12.24)
+
+* feat: optional SQLite WAL mode and database cache size, off by default, with a restart and a fallback if WAL files cannot be created (#9443)
+* feat: backlog overview Quality and Paused filters; paused shows are marked and hidden by default (#9445)
+* feat: quality backlog search lookback in days, months, or years; wanted episodes stay searchable regardless of age (#9445)
+* feat: log viewer line count, wrap, incremental live updates, and light/dark readability (#9441)
+* feat: show and movie ratings as percentages, start year and runtime, TMDB links, and separate TMDB lists and TVMaze premieres (#9425)
+* update: the configured cache size applies to the main and movie databases (#9444)
+* update: database backups take consistent snapshots, and restore retires existing files and rolls back if replacement fails (#9443)
+* fix: history removal handles selected entries with multiple dates and leaves history unchanged when no valid entries are selected (#9448)
+* fix: archived episodes return to downloaded when their files are found on re-scan (#9443)
+* fix: log viewer groups multi-line entries, keeps indentation, searches the whole entry, and serves live updates as plain text (#9424)
+* fix: the log pane fits the available window height (#9447)
+* fix: AniDB file downloads verify TLS certificates (#9447)
+* ci: lint and test Ubuntu Python 3.13 first, then Python 3.11, 3.12, and 3.14 on Ubuntu and Python 3.14 on Windows and macOS (#9447)
+* chore: dependency updates (#9414, #9415, #9416, #9417, #9418, #9419, #9420, #9421, #9422, #9423, #9442)
+
+### 2026.12.12
+
+[full changelog](https://github.com/SickChill/SickChill/compare/2026.11.23...2026.12.12)
+
+* feat: show pages load the newest episodes first, then the rest in batches, with pause, resume, and retry (#9411)
+* feat: home and movie posters load as they approach the screen (#9411)
+* feat: optional Fanart.tv API key, with poster, banner, fanart, and season artwork lookup (#9381)
+* update: the web server is Flask, and the pages are Jinja HTML templates (#9391, #9394, #9395)
+* update: home statistics are one grouped query, cached briefly, and a passed air date keeps its status when indexer data is missing (#9390)
+* update: a show name that includes its year still matches the release (#9378)
+* update: anime scene seasons follow the numbering mode, and a broken scene map does not invent episode numbers (#9392, #9394)
+* update: backlog search can replace a downloaded or snatched file whose quality is not allowed (#9406)
+* update: the TV cache stores the TVDB season type and upgrades existing databases (#9377)
+* update: versioned static files are cached for a year, and an interrupted episode-cache load is not treated as finished (#9395)
+* fix: static-file checks use the real path, so a symlink cannot leave the data directory (#9410)
+* fix: URL checks keep certificate verification, and the Plex notifier sends the configured host (#9410)
+* fix: provider errors and logs mask API keys (#9381, #9389)
+* fix: a failed page render is reported as a template error (#9411)
+* ci: require Python 3.11.5 or newer (#9380)
+* chore: move the remaining oldbeard modules (#9362)
+* chore: drop source-map comments and vendor CSS that current browsers reject (#9408)
+* chore: dependency updates (#9379, #9380, #9389, #9407)
+
+### 2026.11.23
+
+[full changelog](https://github.com/SickChill/SickChill/compare/2026.10.8...2026.11.23)
+
+* feat: pause the search queue and retry connectivity on DNS/connect failures and hung searches (#9323)
+* feat: show size on each show (#9271)
+* feat: flexible home show list (#9269)
+* feat: expanded network logos, with the network name shown when the image file is missing (#9273, #9290, #9326)
+* update: post-processing release names are parsed with guessit (#9344)
+* update: copy, hardlink, and reversed-symlink processing keep associated source files (#9291)
+* update: NZBGet records a failed download when the job folder was never created, and a season NZB can be sent to SABnzbd (#9266, #9268, #9359)
+* update: NZB account and API errors stay retryable; a missing item (code 300) stays a dead URL (#9359)
+* update: provider JSON that uses `\'` in a name is read as an apostrophe (#9360)
+* update: the log view groups `WEBSERVER-*` and `NOTIFICATIONS-*` threads under their prefix (#9361)
+* update: Jackett results that carry more than one info-hash (#9356, #9357, #9358)
+* update: backlog search falls back from episodes to a season pack, and manual search stays on the requested episode (#9263)
+* update: proper, backlog, and manual searches drop extra quality text and filter more tightly, including anime propers (#9265, #9267, #9270, #9286, #9287)
+* update: unused libraries removed; IMDb and Kodi use in-tree clients (#9252)
+* update: search iteration, image-cache population, and a warning when a database update fails (#9341, #9345, #9346)
+* fix: use the new release group in `%RG` when replacing an existing episode file (#9322)
+* fix: persist a filename-derived release group after a successful rename when none is stored (#9322)
+* fix: stop the web server on the Tornado IOLoop thread before spawning a restart so Linux menu restart can bind the port (#9320)
+* fix: backlog `forceSearch` lastRun is timezone-aware (#9251)
+* fix: Pirate Bay dates use the SickChill timezone (#9250)
+* fix: IMDb country names and origin country codes (#9342, #9343)
+* ci: test Python 3.14 on Ubuntu, Windows, and macOS while keeping 3.11–3.13 (#9312)
+* ci: Docker images, Test-Docker smoke, and Deploy on Python 3.14 (#9312)
+* update: Debian 13 and Ubuntu 24.04 installers, including Raspberry Pi package errors (#9272)
+* chore: dependency updates (#9264, #9274, #9275, #9285, #9288, #9289, #9292, #9311, #9321, #9324, #9355)
+
+### 2026.10.8
+
+[full changelog](https://github.com/SickChill/SickChill/compare/2026.9.18...2026.10.8)
+
+* feat: plugin platform for download clients, providers, metadata generators, and notifiers, with hybrid config migration (#9188)
+* feat: anime numbering modes and Nyaa search/config updates (#9231)
+* feat: home show-list Location column and table layout (#9235, #9236)
+* feat: persist manual post-processing form settings (#9237)
+* feat: optional poster hover zoom on the home page (#9239)
+* update: block `.exe` search hits so they are not cached or snatched (#9232)
+* update: provider HTTP 429 / rate-limit handling (#9224)
+* update: Windows timezone, `fromtimestamp`, and drive-map handling (#9203, #9204, #9208, #9217)
+* update: chmod the subtitle file actually written; associated-file / sidecar paths (#9201, #9199)
+* update: metadata per-episode runtime as a string (#9205)
+* update: failed-download handling (#9207)
+* update: README TheTVDB attribution logos (dark/light) (#9240, #9241, #9242)
+* ci: Docker image size reduction; GitHub packaging/build updates (#9223, #9222)
+* chore: DSM6/Synology greenlet floor (#9234)
+* chore: drop Python 3.10; require 3.11+ and SQLAlchemy 2.1
+* chore: dependency updates (#9200, #9219, #9220, #9227, #9233)
+
+### 2026.9.18
+
+[full changelog](https://github.com/SickChill/SickChill/compare/2024.3.1...2026.9.18)
+
+* feat: TVDB v4 indexer implementation (#9089)
+* feat: built-in Jackett-SC provider, including HTTP for local/LAN/Docker hosts (#9148, #9167)
+* feat: replace Trakt discovery lists with TMDB and TVMaze lists (#9103)
+* feat: Trakt return / device auth improvements (#9145)
+* feat: status table start times (#9139)
+* feat: DB UI response-rate improvements (#9120)
+* update: multi-episode single-file post-processing (contiguous packs, history for all eps, clearer failures) (#9173)
+* update: anime/AniDB scene-exception refresh performance and name-cache lock (#9165, #9183)
+* update: IMDb redirect/legacy title ids (#9165)
+* update: provider rename when custom names collide with built-ins (#9170, #9171)
+* update: schedule secondary sort by show name; coming-episodes window (#9171)
+* update: MediaBrowser/TVDB artwork URL double `/banners/` path (#9181)
+* update: image fetch/replacer and Edit Show artwork save (#9146, #9161, #9163)
+* update: show refresh, queues, propers, logs, and related stability updates (#9118, #9119, #9134, #9142, #9046)
+* ci: Docker immutable tags `branch{run_id}-{sha:12}`; Dependabot deploy skip (#9168, #9164)
+* chore: dependency updates and TODO cleanup (#9180, #9182, and prior Dependabot bundles)
+
 ### 2024.3.1
 
 [full changelog](https://github.com/SickChill/SickChill/compare/2024.2.27...2024.3.1)

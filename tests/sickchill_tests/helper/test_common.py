@@ -9,19 +9,20 @@ from pathlib import Path
 
 from sickchill import settings
 from sickchill.helper.common import (
+    MEDIA_EXTENSIONS,
+    SUBTITLE_EXTENSIONS,
     convert_size,
     episode_num,
     http_code_description,
+    is_blocked_search_result,
     is_media_file,
     is_rar_file,
     is_sync_file,
     is_torrent_or_nzb_file,
-    MEDIA_EXTENSIONS,
     pretty_file_size,
     remove_extension,
     replace_extension,
     sanitize_filename,
-    SUBTITLE_EXTENSIONS,
     try_int,
 )
 
@@ -64,6 +65,23 @@ class CommonTests(unittest.TestCase):
         for test in test_cases, unicode_test_cases:
             for http_code, result in test.items():
                 assert http_code_description(http_code) == result
+
+    def test_is_blocked_search_result(self):
+        """Titles and download URLs ending in .exe are blocked; torrents/videos are not."""
+        assert is_blocked_search_result("Show.Name.S01E01.720p.HDTV.x264.exe")
+        assert is_blocked_search_result("Show.Name.S01E01.EXE")
+        assert is_blocked_search_result(name="Show.Name.S01E01.720p.HDTV.x264-GROUP", url="https://example.com/dl/Show.S01E01.exe")
+        assert is_blocked_search_result(name="Show.Name.S01E01.720p.HDTV.x264-GROUP", url="https://example.com/dl/Show.S01E01.exe?token=abc")
+        assert is_blocked_search_result(url="magnet:?xt=urn:btih:abc&dn=Show.Name.S01E01.exe")
+        assert not is_blocked_search_result("Show.Name.S01E01.720p.HDTV.x264-GROUP")
+        assert not is_blocked_search_result("Show.Name.S01E01.720p.HDTV.x264.mkv")
+        assert not is_blocked_search_result("Show.Name.S01E01.720p.HDTV.x264.exe.torrent")
+        assert not is_blocked_search_result(name="Show.Name.S01E01.720p.HDTV.x264-GROUP", url="https://example.com/dl/Show.S01E01.torrent")
+        assert not is_blocked_search_result(None, None)
+        assert not is_blocked_search_result("", "")
+        # urlparse raises ValueError on invalid IPv6; still inspect the path for .exe
+        assert is_blocked_search_result(url="http://[::1/Show.S01E01.exe")
+        assert not is_blocked_search_result(url="http://[::1/Show.S01E01.torrent")
 
     def test_is_sync_file(self):
         """
@@ -169,25 +187,20 @@ class CommonTests(unittest.TestCase):
         """
         Test is_media_file
         """
-        # TODO: Add unicode tests
-        # TODO: Add MAC OS resource fork tests
-        # TODO: Add RARBG release tests
-        # RARBG release intros should be ignored
-        # MAC OS's "resource fork" files should be ignored
-        # Extras should be ignored
-        # and the file extension should be in the list of media extensions
+        # Still useful to add: unicode filenames and macOS resource-fork (._*) cases.
+        # RARBG intros and sample/extras handling are covered below.
 
         # Test all valid media extensions
         temp_name = "Show.Name.S01E01.HDTV.x264-SICKCHILL"
-        extension_tests = {".".join((temp_name, ext)): True for ext in MEDIA_EXTENSIONS}
+        extension_tests = {f"{temp_name}.{ext}": True for ext in MEDIA_EXTENSIONS}
         # ...and some invalid ones
         other_extensions = ["txt", "sfv", "srr", "rar", "nfo", "zip"]
-        extension_tests.update({".".join((temp_name, ext)): False for ext in other_extensions + SUBTITLE_EXTENSIONS})
+        extension_tests.update({f"{temp_name}.{ext}": False for ext in other_extensions + SUBTITLE_EXTENSIONS})
 
         # Test using Path
         path_name = "Show.Name.S01E02.HDTV.x264-SICKCHILL"
-        path_tests = {Path(".".join((path_name, ext))): True for ext in MEDIA_EXTENSIONS}
-        path_tests.update({Path(".".join((path_name, ext))): False for ext in other_extensions + SUBTITLE_EXTENSIONS})
+        path_tests = {Path(f"{path_name}.{ext}"): True for ext in MEDIA_EXTENSIONS}
+        path_tests.update({Path(f"{path_name}.{ext}"): False for ext in other_extensions + SUBTITLE_EXTENSIONS})
 
         # Samples should be ignored
         sample_tests = {  # Samples should be ignored, valid samples will return False
@@ -391,7 +404,6 @@ class CommonTests(unittest.TestCase):
         """
         Test sanitize filename
         """
-        # noinspection PyByteLiteral
         test_cases = {
             None: "",
             42: "",
@@ -504,10 +516,10 @@ class CommonTests(unittest.TestCase):
         assert convert_size("-1 GB", -1) == 0
 
         # can also use `or` for a default value
-        assert convert_size(None) or 100 == 100
-        assert convert_size(None) or 1.61803 == 1.61803  # default doesn't have to be integer
-        assert convert_size(None) or "100" == "100"  # default doesn't have to be numeric either
-        assert convert_size("-1 GB") or -1 == -1  # can use `or` to provide a default when size evaluates to 0
+        assert (convert_size(None) or 100) == 100
+        assert (convert_size(None) or 1.61803) == 1.61803  # default doesn't have to be integer
+        assert (convert_size(None) or "100") == "100"  # default doesn't have to be numeric either
+        assert (convert_size("-1 GB") or -1) == -1  # can use `or` to provide a default when size evaluates to 0
 
         # default units can be kwarg'd
         assert convert_size("1", default_units="GB") == convert_size("1 GB")

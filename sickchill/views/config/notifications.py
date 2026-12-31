@@ -1,13 +1,11 @@
 import os
 
-from tornado.web import addslash
-
 import sickchill.start
 from sickchill import logger, settings
-from sickchill.helper import try_int
-from sickchill.oldbeard import config, filters, ui
+from sickchill.helper import config, filters, try_int, ui
 from sickchill.views.common import PageTemplate
 from sickchill.views.config.index import Config
+from sickchill.views.http import addslash
 from sickchill.views.routes import Route
 
 
@@ -15,7 +13,16 @@ from sickchill.views.routes import Route
 class ConfigNotifications(Config):
     @addslash
     def index(self):
-        t = PageTemplate(rh=self, filename="config_notifications.mako")
+        # Templates read settings.*; keep notifier settings synced without touching clients/providers.
+        try:
+            from sickchill.plugins.legacy_maps import NOTIFIER_LEGACY_MAPS
+            from sickchill.plugins.settings import sync_legacy_maps_to_settings
+
+            sync_legacy_maps_to_settings(settings.CFG, NOTIFIER_LEGACY_MAPS)
+        except Exception:
+            logger.warning("Could not synchronize notifier settings for the notifications page", exc_info=True)
+
+        t = PageTemplate(rh=self, filename="config_notifications.html")
 
         return t.render(
             submenu=self.ConfigMenu(),
@@ -65,13 +72,6 @@ class ConfigNotifications(Config):
         settings.JELLYFIN_HOST = config.clean_url(self.get_body_argument("jellyfin_host", default=None))
         settings.JELLYFIN_APIKEY = filters.unhide(settings.JELLYFIN_APIKEY, self.get_body_argument("jellyfin_apikey", default=None))
 
-        settings.USE_GROWL = config.checkbox_to_value(self.get_body_argument("use_growl", default=None))
-        settings.GROWL_NOTIFY_ONSNATCH = config.checkbox_to_value(self.get_body_argument("growl_notify_onsnatch", default=None))
-        settings.GROWL_NOTIFY_ONDOWNLOAD = config.checkbox_to_value(self.get_body_argument("growl_notify_ondownload", default=None))
-        settings.GROWL_NOTIFY_ONSUBTITLEDOWNLOAD = config.checkbox_to_value(self.get_body_argument("growl_notify_onsubtitledownload", default=None))
-        settings.GROWL_HOST = config.clean_host(self.get_body_argument("growl_host", default=None), default_port=23053)
-        settings.GROWL_PASSWORD = filters.unhide(settings.GROWL_PASSWORD, self.get_body_argument("growl_password", default=None))
-
         settings.USE_FREEMOBILE = config.checkbox_to_value(self.get_body_argument("use_freemobile", default=None))
         settings.FREEMOBILE_NOTIFY_ONSNATCH = config.checkbox_to_value(self.get_body_argument("freemobile_notify_onsnatch", default=None))
         settings.FREEMOBILE_NOTIFY_ONDOWNLOAD = config.checkbox_to_value(self.get_body_argument("freemobile_notify_ondownload", default=None))
@@ -108,15 +108,6 @@ class ConfigNotifications(Config):
         settings.TWITTER_USEDM = config.checkbox_to_value(self.get_body_argument("twitter_usedm", default=None))
         settings.TWITTER_DMTO = self.get_body_argument("twitter_dmto", default=None)
 
-        settings.USE_TWILIO = config.checkbox_to_value(self.get_body_argument("use_twilio", default=None))
-        settings.TWILIO_NOTIFY_ONSNATCH = config.checkbox_to_value(self.get_body_argument("twilio_notify_onsnatch", default=None))
-        settings.TWILIO_NOTIFY_ONDOWNLOAD = config.checkbox_to_value(self.get_body_argument("twilio_notify_ondownload", default=None))
-        settings.TWILIO_NOTIFY_ONSUBTITLEDOWNLOAD = config.checkbox_to_value(self.get_body_argument("twilio_notify_onsubtitledownload", default=None))
-        settings.TWILIO_PHONE_SID = self.get_body_argument("twilio_phone_sid", default=None)
-        settings.TWILIO_ACCOUNT_SID = self.get_body_argument("twilio_account_sid", default=None)
-        settings.TWILIO_AUTH_TOKEN = self.get_body_argument("twilio_auth_token", default=None)
-        settings.TWILIO_TO_NUMBER = self.get_body_argument("twilio_to_number", default=None)
-
         settings.USE_SLACK = config.checkbox_to_value(self.get_body_argument("use_slack", default="False"))
         settings.SLACK_NOTIFY_SNATCH = config.checkbox_to_value(self.get_body_argument("slack_notify_snatch", default=None))
         settings.SLACK_NOTIFY_DOWNLOAD = config.checkbox_to_value(self.get_body_argument("slack_notify_download", default=None))
@@ -124,7 +115,7 @@ class ConfigNotifications(Config):
         settings.SLACK_WEBHOOK = self.get_body_argument("slack_webhook", default=None)
         settings.SLACK_ICON_EMOJI = self.get_body_argument("slack_icon_emoji", default=None)
 
-        settings.USE_MATTERMOST = config.checkbox_to_value(self.get_body_argument("trakt_remove_serieslist", default=None))
+        settings.USE_MATTERMOST = config.checkbox_to_value(self.get_body_argument("use_mattermost", default=None))
         settings.MATTERMOST_NOTIFY_SNATCH = config.checkbox_to_value(self.get_body_argument("mattermost_notify_snatch", default=None))
         settings.MATTERMOST_NOTIFY_DOWNLOAD = config.checkbox_to_value(self.get_body_argument("mattermost_notify_download", default=None))
         settings.MATTERMOST_NOTIFY_SUBTITLEDOWNLOAD = config.checkbox_to_value(self.get_body_argument("mattermost_notify_subtitledownload", default=None))
@@ -132,7 +123,7 @@ class ConfigNotifications(Config):
         settings.MATTERMOST_USERNAME = self.get_body_argument("mattermost_username", default=None)
         settings.MATTERMOST_ICON_EMOJI = self.get_body_argument("mattermost_icon_emoji", default=None)
 
-        settings.USE_MATTERMOSTBOT = config.checkbox_to_value(self.get_body_argument("nmjv2_database", default=None))
+        settings.USE_MATTERMOSTBOT = config.checkbox_to_value(self.get_body_argument("use_mattermostbot", default=None))
         settings.MATTERMOSTBOT_NOTIFY_SNATCH = config.checkbox_to_value(self.get_body_argument("mattermostbot_notify_snatch", default=None))
         settings.MATTERMOSTBOT_NOTIFY_DOWNLOAD = config.checkbox_to_value(self.get_body_argument("mattermostbot_notify_download", default=None))
         settings.MATTERMOSTBOT_NOTIFY_SUBTITLEDOWNLOAD = config.checkbox_to_value(self.get_body_argument("mattermostbot_notify_subtitledownload", default=None))
@@ -164,12 +155,6 @@ class ConfigNotifications(Config):
         settings.DISCORD_NAME = self.get_body_argument("discord_name", default=None)
         settings.DISCORD_AVATAR_URL = self.get_body_argument("discord_avatar_url", default=None)
         settings.DISCORD_TTS = config.checkbox_to_value(self.get_body_argument("discord_tts", default=None))
-
-        settings.USE_BOXCAR2 = config.checkbox_to_value(self.get_body_argument("use_boxcar2", default=None))
-        settings.BOXCAR2_NOTIFY_ONSNATCH = config.checkbox_to_value(self.get_body_argument("boxcar2_notify_onsnatch", default=None))
-        settings.BOXCAR2_NOTIFY_ONDOWNLOAD = config.checkbox_to_value(self.get_body_argument("boxcar2_notify_ondownload", default=None))
-        settings.BOXCAR2_NOTIFY_ONSUBTITLEDOWNLOAD = config.checkbox_to_value(self.get_body_argument("boxcar2_notify_onsubtitledownload", default=None))
-        settings.BOXCAR2_ACCESSTOKEN = self.get_body_argument("boxcar2_accesstoken", default=None)
 
         settings.USE_PUSHOVER = config.checkbox_to_value(self.get_body_argument("use_pushover", default=None))
         settings.PUSHOVER_NOTIFY_ONSNATCH = config.checkbox_to_value(self.get_body_argument("pushover_notify_onsnatch", default=None))
@@ -206,7 +191,7 @@ class ConfigNotifications(Config):
         )
 
         config.change_use_trakt(self.get_body_argument("use_trakt", default=None))
-        settings.TRAKT_USERNAME = self.get_body_argument("trakt_username", default=None)
+        # Username / Client ID / Secret / PIN live under Config → General → Indexer / Data
         settings.TRAKT_REMOVE_WATCHLIST = config.checkbox_to_value(self.get_body_argument("trakt_remove_watchlist", default=None))
         settings.TRAKT_REMOVE_SERIESLIST = config.checkbox_to_value(self.get_body_argument("trakt_remove_serieslist", default=None))
         settings.TRAKT_REMOVE_SHOW_FROM_SICKCHILL = config.checkbox_to_value(self.get_body_argument("trakt_remove_show_from_sickchill", default=None))
@@ -243,18 +228,16 @@ class ConfigNotifications(Config):
         settings.PYTIVO_SHARE_NAME = self.get_body_argument("pytivo_share_name", default=None)
         settings.PYTIVO_TIVO_NAME = self.get_body_argument("pytivo_tivo_name", default=None)
 
-        settings.USE_PUSHALOT = config.checkbox_to_value(self.get_body_argument("use_pushalot", default=None))
-        settings.PUSHALOT_NOTIFY_ONSNATCH = config.checkbox_to_value(self.get_body_argument("pushalot_notify_onsnatch", default=None))
-        settings.PUSHALOT_NOTIFY_ONDOWNLOAD = config.checkbox_to_value(self.get_body_argument("pushalot_notify_ondownload", default=None))
-        settings.PUSHALOT_NOTIFY_ONSUBTITLEDOWNLOAD = config.checkbox_to_value(self.get_body_argument("pushalot_notify_onsubtitledownload", default=None))
-        settings.PUSHALOT_AUTHORIZATIONTOKEN = self.get_body_argument("pushalot_authorizationtoken", default=None)
-
         settings.USE_PUSHBULLET = config.checkbox_to_value(self.get_body_argument("use_pushbullet", default=None))
         settings.PUSHBULLET_NOTIFY_ONSNATCH = config.checkbox_to_value(self.get_body_argument("pushbullet_notify_onsnatch", default=None))
         settings.PUSHBULLET_NOTIFY_ONDOWNLOAD = config.checkbox_to_value(self.get_body_argument("pushbullet_notify_ondownload", default=None))
         settings.PUSHBULLET_NOTIFY_ONSUBTITLEDOWNLOAD = config.checkbox_to_value(self.get_body_argument("pushbullet_notify_onsubtitledownload", default=None))
         settings.PUSHBULLET_API = self.get_body_argument("pushbullet_api", default=None)
-        settings.PUSHBULLET_DEVICE = self.get_body_argument("pushbullet_device_list", default=None)
+        # The select is omitted until its options load. The hidden field keeps the saved device.
+        device = self.get_body_argument("pushbullet_device_list", default=None)
+        if device is None:
+            device = self.get_body_argument("pushbullet_device", default=None)
+        settings.PUSHBULLET_DEVICE = device
         settings.PUSHBULLET_CHANNEL = self.get_body_argument("pushbullet_channel_list", default="")
 
         settings.USE_GOTIFY = config.checkbox_to_value(self.get_body_argument("use_gotify", default=None))
@@ -264,6 +247,7 @@ class ConfigNotifications(Config):
         settings.GOTIFY_HOST = self.get_body_argument("gotify_host", default=None)
         settings.GOTIFY_AUTHORIZATIONTOKEN = self.get_body_argument("gotify_authorizationtoken", default=None)
 
+        self.log_configuration_save("Notifications")
         sickchill.start.save_config()
 
         if results:
@@ -273,4 +257,4 @@ class ConfigNotifications(Config):
         else:
             ui.notifications.message(_("Configuration Saved"), os.path.join(settings.CONFIG_FILE))
 
-        return self.redirect("/config/notifications/")
+        return self.config_save_response("/config/notifications/")

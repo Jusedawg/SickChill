@@ -5,8 +5,8 @@ Test shows
 import unittest
 
 from sickchill import settings
+from sickchill.common import Quality
 from sickchill.helper.exceptions import MultipleShowObjectsException
-from sickchill.oldbeard.common import Quality
 from sickchill.show.Show import Show
 from sickchill.tv import TVShow
 
@@ -59,7 +59,6 @@ class ShowTests(unittest.TestCase):
                 if use_shows:
                     assert Show.find(shows, indexer_id) == result, (indexer_id, result, shows)
                 else:
-                    # noinspection PyTypeChecker
                     assert Show.find(None, indexer_id) == result, (indexer_id, result, shows)
 
         with self.assertRaises(MultipleShowObjectsException):
@@ -120,11 +119,11 @@ class TestTVShow(TVShow):
     def __init__(self, indexer, indexer_id):
         super().__init__(indexer, indexer_id)
 
-    def load_from_db(self):
+    def load_from_db(self, db_row=None, imdb_row=None):
         """
         Override TVShow.loadFromDB to avoid DB access during testing
         """
-        pass
+        _ = db_row, imdb_row
 
 
 if __name__ == "__main__":

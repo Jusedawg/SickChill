@@ -3,15 +3,14 @@ import re
 from typing import Union
 from xml.etree import ElementTree
 
-import fanart
 import tmdbsimple
-from fanart.core import Request as fanartRequest
 
 import sickchill
 from sickchill import logger, settings
+from sickchill.helper import helpers
 from sickchill.helper.common import remove_extension, replace_extension, try_int
-from sickchill.oldbeard import helpers
 from sickchill.providers.metadata import helpers as metadata_helpers
+from sickchill.providers.metadata.fanart_api import lookup_show_images
 
 
 class GenericMetadata(object):
@@ -409,9 +408,8 @@ class GenericMetadata(object):
 
             logger.debug("Writing show nfo file to " + nfo_file_path)
 
-            nfo_file = open(nfo_file_path, "wb")
-            data.write(nfo_file, encoding="UTF-8", xml_declaration=True)
-            nfo_file.close()
+            with open(nfo_file_path, "wb") as nfo_file:
+                data.write(nfo_file, encoding="UTF-8", xml_declaration=True)
             helpers.chmodAsParent(nfo_file_path)
         except IOError as error:
             logger.error(f"Unable to write file to {nfo_file_path} - are you sure the folder is writable? {error}")
@@ -456,9 +454,8 @@ class GenericMetadata(object):
                 helpers.chmodAsParent(nfo_file_dir)
 
             logger.debug("Writing episode nfo file to " + nfo_file_path)
-            nfo_file = open(nfo_file_path, "wb")
-            data.write(nfo_file, encoding="UTF-8", xml_declaration=True)
-            nfo_file.close()
+            with open(nfo_file_path, "wb") as nfo_file:
+                data.write(nfo_file, encoding="UTF-8", xml_declaration=True)
             helpers.chmodAsParent(nfo_file_path)
         except IOError as error:
             logger.error(f"Unable to write file to {nfo_file_path} - are you sure the folder is writable? {error}")
@@ -701,9 +698,8 @@ class GenericMetadata(object):
                 os.makedirs(image_dir)
                 helpers.chmodAsParent(image_dir)
 
-            outFile = open(image_path, "wb")
-            outFile.write(image_data)
-            outFile.close()
+            with open(image_path, "wb") as outFile:
+                outFile.write(image_data)
             helpers.chmodAsParent(image_path)
         except IOError as error:
             logger.error(f"Unable to write file to {image_path} - are you sure the folder is writable? {error}")
@@ -736,9 +732,9 @@ class GenericMetadata(object):
 
         def fix_xml():
             logger.info(
-                _(
-                    "There was an error loading {0}, trying to repair it by fixing & symbols. If it still has problems, please check the file " "manually"
-                ).format(metadata_path)
+                _("There was an error loading {0}, trying to repair it by fixing & symbols. If it still has problems, please check the file manually").format(
+                    metadata_path
+                )
             )
             with open(metadata_path) as __xml_file:
                 output = __xml_file.read()
@@ -801,19 +797,22 @@ class GenericMetadata(object):
         if not types[img_type]:
             return [] if multiple else ""
 
-        # get TMDB configuration info
-        tmdbsimple.API_KEY = settings.TMDB_API_KEY
-        config = tmdbsimple.Configuration()
-        response = config.info()
-        base_url = response["images"]["base_url"]
-        sizes = response["images"]["poster_sizes"]
-
-        def size_str_to_int(x):
-            return float("inf") if x == "original" else int(x[1:])
-
-        max_size = max(sizes, key=size_str_to_int)
-
         try:
+            tmdbsimple.API_KEY = settings.TMDB_API_KEY
+            # Finite default timeout; only set if not already configured
+            if not getattr(tmdbsimple, "REQUESTS_TIMEOUT", None):
+                tmdbsimple.REQUESTS_TIMEOUT = 30
+
+            config = tmdbsimple.Configuration()
+            response = config.info()
+            base_url = response["images"]["base_url"]
+            sizes = response["images"]["poster_sizes"]
+
+            def size_str_to_int(x):
+                return float("inf") if x == "original" else int(x[1:])
+
+            max_size = max(sizes, key=size_str_to_int)
+
             results = []
             find = tmdbsimple.Find(show.indexerid)
             found = find.info(external_source="tvdb_id")
@@ -827,52 +826,16 @@ class GenericMetadata(object):
                             return results[0]
                     return results
         except Exception as error:
-            logger.debug(error)
+            logger.debug(f"TMDB image lookup failed for {show.name}: {error}")
 
         logger.info("Could not find any " + img_type + " images on TMDB for " + show.name)
+        return [] if multiple else ""
 
     @staticmethod
     def _retrieve_show_image_urls_from_fanart(show, img_type, thumb=False, season=None, multiple=False):
-        types = {
-            "poster": fanart.TYPE.TV.POSTER,
-            "banner": fanart.TYPE.TV.BANNER,
-            "poster_thumb": fanart.TYPE.TV.POSTER,
-            "banner_thumb": fanart.TYPE.TV.BANNER,
-            "fanart": fanart.TYPE.TV.BACKGROUND,
-            "season_poster": fanart.TYPE.TV.SEASONPOSTER,
-            "season_banner": fanart.TYPE.TV.SEASONBANNER,
-        }
-
-        try:
-            if img_type in types:
-                request = fanartRequest(
-                    apikey=settings.FANART_API_KEY,
-                    id=show.indexerid,
-                    ws=fanart.WS.TV,
-                    type=types[img_type],
-                    sort=fanart.SORT.POPULAR,
-                    limit=(fanart.LIMIT.ONE, fanart.LIMIT.ALL)[season is None],
-                )
-
-                resp = request.response()
-                results = resp[types[img_type]]
-                if season is not None:
-                    results = [x for x in results if try_int(x["season"], default_value=None) == season]
-
-                def _to_preview_url(url):
-                    return re.sub("/fanart/", "/preview/", url)
-
-                if multiple:
-                    urls = [result["url"] for result in results]
-                    if thumb:
-                        urls = [_to_preview_url(url) for url in urls]
-                    return urls
-                else:
-                    url = results[0]["url"]
-                    if thumb:
-                        url = _to_preview_url(url)
-                    return url
-        except Exception as error:
-            logger.debug(error)
+        found = lookup_show_images(show, img_type, thumb=thumb, season=season, multiple=multiple)
+        if found:
+            return found
 
         logger.info("Could not find any " + img_type + " images on Fanart.tv for " + show.name)
+        return [] if multiple else ""

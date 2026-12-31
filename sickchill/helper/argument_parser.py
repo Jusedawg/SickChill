@@ -1,6 +1,6 @@
 import os
 import sys
-from argparse import ArgumentParser, SUPPRESS
+from argparse import SUPPRESS, ArgumentParser
 
 
 class SickChillArgumentParser:
@@ -19,8 +19,9 @@ class SickChillArgumentParser:
         self.parser.add_argument("-p", "--port", type=int, help="the port to listen on")
         self.parser.add_argument(
             "--datadir",
-            help="full path to a folder where the database, config, cache and log files should be stored. Default: {data_dir}"
-            "{sep}".format(data_dir=self.data_dir, sep=os.sep),
+            help="full path to a folder where the database, config, cache and log files should be stored. Default: {data_dir}{sep}".format(
+                data_dir=self.data_dir, sep=os.sep
+            ),
         )
         self.parser.add_argument(
             "--config",
@@ -35,7 +36,7 @@ class SickChillArgumentParser:
         self.parser.add_argument(
             "--force-update",
             action="store_true",
-            help="download the latest stable version and force an " "update (use when you're unable to do so using " "the web ui)",
+            help="download the latest stable version and force an update (use when you're unable to do so using the web ui)",
         )
         self.parser.add_argument(
             "--install-file",
@@ -47,9 +48,6 @@ class SickChillArgumentParser:
         self.parser.add_argument("--no-file-logging", action="store_true", default=False, help=SUPPRESS)
 
         self.parser.add_argument("--no-update", action="store_true", help="disable the built-in updater")
-        self.parser.add_argument("--flask", action="store_true", help="run the flask server")
-        self.parser.add_argument("--flask-host", help="the host for flask listen on", required=False)
-        self.parser.add_argument("--flask-port", type=int, help="the port for flask listen on", required=False)
 
         test_subparser = self.parser.add_subparsers(help="test commands parsers", dest="subparser_name")
         test_name_parser = test_subparser.add_parser("test-name", help="test a release name to see the parse result")

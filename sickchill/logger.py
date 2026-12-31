@@ -1,15 +1,15 @@
+import json
 import logging
 import logging.handlers
 import os
 import re
 import sys
 from logging import NullHandler
-from urllib.parse import quote
+from urllib.parse import parse_qsl, quote, quote_plus
 
 from sickchill import settings
 from sickchill.helper.common import dateTimeFormat
 from sickchill.logging.weblog import WebErrorViewer
-from sickchill.oldbeard import notifiers
 
 # log levels
 ERROR = logging.ERROR
@@ -28,6 +28,237 @@ LOGGING_LEVELS = {
 
 censored_items = {}
 
+CENSOR_PLACEHOLDER = "*" * 8
+# Placeholders / type names that show up in logs (empty preferred quality is "None",
+# qBittorrent args use Python None, post-process release_name can be None).
+_CENSOR_SKIP = frozenset(
+    {
+        "none",
+        "true",
+        "false",
+        "yes",
+        "no",
+        "on",
+        "off",
+        "null",
+        "nil",
+        "0",
+        "1",
+        "-1",
+        "tv",
+        "anime",
+        "sickchill",
+        "http",
+        "https",
+        "nzbget",
+    }
+)
+_MIN_CENSOR_LEN = 3
+_SENSITIVE_KEYS = frozenset(
+    {
+        "password",
+        "passwd",
+        "passkey",
+        "pass",
+        "pwd",
+        "username",
+        "user",
+        "api_key",
+        "apikey",
+        "client_key",
+        "jackett_apikey",
+        "hash",
+        "digest",
+        "pin",
+        "token",
+        "secret",
+        "cookies",
+        "cookie",
+        "authorization",
+        "authorizationtoken",
+        "webhook",
+        "access_token",
+        "refresh_token",
+        "api_secret",
+        "auth_token",
+    }
+)
+_SECRET_NAME_TOKENS = frozenset(
+    {
+        "password",
+        "passwd",
+        "passkey",
+        "username",
+        "apikey",
+        "token",
+        "secret",
+        "webhook",
+        "hash",
+        "digest",
+        "pin",
+        "cookies",
+        "cookie",
+        "authorization",
+    }
+)
+
+
+def usable_censor_value(value) -> str | None:
+    """Return a string worth masking, or None for placeholders / empty / too-short values."""
+    if value is None:
+        return None
+    if isinstance(value, bytes):
+        try:
+            value = value.decode()
+        except UnicodeDecodeError:
+            return None
+    if isinstance(value, bool) or not isinstance(value, (str, int, float)):
+        return None
+    text = str(value).strip()
+    if not text or len(text) < _MIN_CENSOR_LEN:
+        return None
+    if text.lower() in _CENSOR_SKIP:
+        return None
+    return text
+
+
+def register_censored(key, value) -> None:
+    """Store a secret for log masking, or drop the key when the value is not usable."""
+    text = usable_censor_value(value)
+    if text is None:
+        censored_items.pop(key, None)
+        return
+    censored_items[key] = text
+
+
+def field_should_censor(name: str, field_type: str = "", secret: bool = False) -> bool:
+    if secret or (field_type or "").lower() == "password":
+        return True
+    lowered = str(name or "").lower().replace("-", "_")
+    if lowered in _SENSITIVE_KEYS:
+        return True
+    return any(token in lowered.split("_") for token in _SECRET_NAME_TOKENS)
+
+
+def is_sensitive_key(name: str) -> bool:
+    lowered = str(name or "").lower().replace("-", "_")
+    if lowered in _SENSITIVE_KEYS:
+        return True
+    return any(token in lowered.split("_") for token in _SECRET_NAME_TOKENS)
+
+
+def _redact_structure(value):
+    if isinstance(value, dict):
+        return {key: (CENSOR_PLACEHOLDER if is_sensitive_key(key) else _redact_structure(item)) for key, item in value.items()}
+    if isinstance(value, list):
+        return [_redact_structure(item) for item in value]
+    return value
+
+
+def redact_post_body(body) -> str:
+    """Mask credential fields in a logged POST body (form or JSON)."""
+    if body is None:
+        return ""
+    if isinstance(body, bytes):
+        try:
+            text = body.decode()
+        except UnicodeDecodeError:
+            return "<binary>"
+    else:
+        text = str(body)
+    stripped = text.strip()
+    if not stripped:
+        return text
+    if stripped[0] in "{[":
+        try:
+            return json.dumps(_redact_structure(json.loads(stripped)))
+        except (TypeError, ValueError):
+            pass
+    if "=" in stripped:
+        pairs = parse_qsl(stripped, keep_blank_values=True)
+        if pairs:
+            parts = []
+            for key, value in pairs:
+                masked = CENSOR_PLACEHOLDER if is_sensitive_key(key) else quote_plus(str(value))
+                parts.append(f"{quote_plus(str(key))}={masked}")
+            return "&".join(parts)
+    return text
+
+
+def _censor_values() -> list[str]:
+    values = []
+    seen: set[str] = set()
+    for item in censored_items.values():
+        text = usable_censor_value(item)
+        if not text or text in seen:
+            continue
+        seen.add(text)
+        values.append(text)
+        for encoded in (quote(text, safe=""), quote_plus(text)):
+            if encoded and encoded not in seen:
+                seen.add(encoded)
+                values.append(encoded)
+    values.sort(key=len, reverse=True)
+    return values
+
+
+def _replace_secret(msg: str, item: str) -> str:
+    if re.fullmatch(r"\w+", item):
+        try:
+            return re.sub(rf"\b{re.escape(item)}\b", CENSOR_PLACEHOLDER, msg)
+        except re.error:
+            pass
+    return msg.replace(item, CENSOR_PLACEHOLDER)
+
+
+def rotated_log_namer(default_name: str) -> str:
+    """
+    RotatingFileHandler default: sickchill.log.1
+    Desired: sickchill.1.log (always end with .log)
+    """
+    # default_name is "{baseFilename}.{n}" e.g. /path/sickchill.log.1
+    base, dot, number = default_name.rpartition(".")
+    if not dot or not number.isdigit() or not base.endswith(".log"):
+        return default_name
+    stem = base[: -len(".log")]
+    return f"{stem}.{number}.log"
+
+
+def rotated_log_path(log_file: str, index: int) -> str:
+    """Path for rotated backup index (1..N): sickchill.1.log"""
+    if log_file.endswith(".log"):
+        return f"{log_file[: -len('.log')]}.{index}.log"
+    return f"{log_file}.{index}.log"
+
+
+def migrate_legacy_rotated_logs(log_file: str, backup_count: int) -> None:
+    """
+    One-time fold of legacy RotatingFileHandler names into the new scheme:
+
+        sickchill.log.N  →  sickchill.N.log
+
+    After this, the next rotate of sickchill.log → sickchill.1.log shifts
+    existing sickchill.N.log → sickchill.(N+1).log via the normal handler loop.
+    Rename highest index first to avoid clobbering.
+    """
+    if not log_file or backup_count < 1:
+        return
+
+    for i in range(int(backup_count), 0, -1):
+        legacy = f"{log_file}.{i}"
+        target = rotated_log_path(log_file, i)
+        if not os.path.isfile(legacy):
+            continue
+        if os.path.abspath(legacy) == os.path.abspath(target):
+            continue
+        if os.path.exists(target):
+            # New-style file already present; leave legacy for manual cleanup
+            continue
+        try:
+            os.rename(legacy, target)
+        except OSError:
+            pass
+
 
 class DispatchFormatter(logging.Formatter, object):
     """
@@ -44,38 +275,40 @@ class DispatchFormatter(logging.Formatter, object):
         :param record: to format
         """
 
-        msg = record.msg
+        try:
+            msg = record.getMessage()
+        except Exception:
+            msg = record.msg
 
-        # set of censored items
-        censored = {item for _, item in censored_items.items() if item}
-        # set of censored items and urlencoded counterparts
-        censored = list(censored | {quote(item) for item in censored})
-        # sort the list in order of descending length so that entire item is censored
-        # e.g. password and password_1 both get censored instead of getting ********_1
-        censored.sort(key=len, reverse=True)
-
-        if not isinstance(msg, (str, bytes)):
+        if isinstance(msg, bytes):
+            try:
+                msg = msg.decode()
+            except UnicodeDecodeError:
+                msg = repr(msg)
+        elif not isinstance(msg, str):
             msg = repr(msg)
 
-        for item in censored:
-            try:
-                # passwords that include ++ for example will error. Cannot escape or it won't match at all.
-                # Always use 8 *'s, so people cant guess censored item length for things like passwords.
-                msg = re.sub(rf"\b({item})\b", "*" * 8, msg)
-            except re.error:
-                msg = msg.replace(item, "*" * 8)
-            except TypeError:
-                print(msg)
+        for item in _censor_values():
+            msg = _replace_secret(msg, item)
 
         # Needed because Newznab apikey isn't stored as key=value in a section.
-        msg = re.sub(r"([&?]r|[&?]apikey|[&?]jackett_apikey|[&?]api_key)(?:=|%3D)[^&]*([&\w]?)", r"\1=**********\2", msg, re.I)
+        # Do not consume the following "&". Otherwise the next credential in the same URL is left visible.
+        msg = re.sub(
+            r"([&?](?:r|apikey|jackett_apikey|api_key|client_key|client-key))(?:=|%3D)[^&]*",
+            r"\1=**********",
+            msg,
+            flags=re.IGNORECASE,
+        )
 
-        # Set the new message into the record!
         record.msg = msg
+        record.args = ()
 
         WebErrorViewer.add(record)
 
-        return super().format(record)
+        formatted = super().format(record)
+        # Escape the output, not record.msg: every handler (console, then file) formats the
+        # same record, so changing the record would escape the second handler's copy twice.
+        return soft_lines(formatted) if record.levelno == DB else formatted
 
 
 class Logger(object):
@@ -89,10 +322,7 @@ class Logger(object):
         self.loggers = [
             logging.getLogger("sickchill"),
             logging.getLogger("sickchill.movie"),
-            logging.getLogger("tornado.general"),
-            logging.getLogger("tornado.application"),
             logging.getLogger("subliminal"),
-            logging.getLogger("tornado.access"),
             logging.getLogger("imdbpy.parser.http.piculet"),
             logging.getLogger("imdbpy.parser.http.domparser"),
             logging.getLogger("sqlalchemy.engine"),
@@ -140,7 +370,7 @@ class Logger(object):
 
         # set minimum logging level allowed for loggers
         for logger in self.loggers:
-            if logger.name in ("subliminal", "tornado.access", "tornado.general", "imdbpy.parser.http.piculet", "imdbpy.parser.http.domparser"):
+            if logger.name in ("subliminal", "imdbpy.parser.http.piculet", "imdbpy.parser.http.domparser"):
                 logger.setLevel("CRITICAL")
             elif (logger.name.startswith("sqlalchemy") or logger.name.startswith("imdb")) and not self.database_logging:
                 logger.setLevel("WARNING")
@@ -159,7 +389,11 @@ class Logger(object):
 
         # rotating log file handler
         if self.file_logging:
+            # Fold sickchill.log.N → sickchill.N.log before the handler runs, so the
+            # next rotate shifts them to .2.log, .3.log, … under the new naming.
+            migrate_legacy_rotated_logs(self.log_file, settings.LOG_NR)
             rfh = logging.handlers.RotatingFileHandler(self.log_file, maxBytes=int(settings.LOG_SIZE * 1048576), backupCount=settings.LOG_NR)
+            rfh.namer = rotated_log_namer
             rfh.setFormatter(DispatchFormatter(log_format, dateTimeFormat))
             rfh.setLevel(log_level)
 
@@ -236,21 +470,75 @@ LOG_FILTERS = {
     "SEARCHQUEUE-BACKLOG": _("Search Queue (Backlog)"),
     "SEARCHQUEUE-MANUAL": _("Search Queue (Manual)"),
     "SEARCHQUEUE-RETRY": _("Search Queue (Retry/Failed)"),
-    "SEARCHQUEUE-RSS": _("Search Queue (RSS)"),
+    "SEARCHQUEUE-PROPER-SEARCH": _("Search Queue (Proper Search)"),
+    "SEARCHQUEUE-SUBTITLE": _("Search Queue (Subtitles)"),
+    "SEARCHQUEUE-CONNECTIVITY-CHECK": _("Search Queue (Connectivity)"),
     "FINDPROPERS": _("Find Propers"),
     "POSTPROCESSOR": _("Postprocessor"),
     "FINDSUBTITLES": _("Find Subtitles"),
     "TRAKTCHECKER": _("Trakt Checker"),
+    # Matches the scheduler thread and every NOTIFICATIONS-<notifier> task.
+    "NOTIFICATIONS": _("Notifications"),
     "EVENT": _("Event"),
-    "ERROR": _("Error"),
-    "TORNADO": _("Tornado"),
-    "Thread": _("Thread"),
+    # Matches the server thread and every WEBSERVER-<page> worker.
+    "WEBSERVER": _("Web Server"),
+    "WEBSERVER-HOME": _("Web Server (Home)"),
     "MAIN": _("Main"),
 }
 
 
-def log_data(min_level, log_filter, log_search, max_lines):
-    regex = r"^\d{4}\-\d{2}\-\d{2} \d{2}\:\d{2}:\d{2} ([A-Z]+) \:\: (.+?) \:\: (.*)$"
+# DB entries are written with "soft" line breaks: a newline becomes the two characters "\n"
+# and a backslash becomes "\\". Each query then stays on one line of the log file, so the
+# level and thread filters (and grep) see the whole query, and the log viewer turns the
+# markers back into line breaks for display.
+_SOFT_ESCAPE = re.compile(r"\\(\\|n)")
+
+
+def soft_lines(text: str) -> str:
+    return text.replace("\\", "\\\\").replace("\n", "\\n")
+
+
+def expand_soft_lines(text: str) -> str:
+    return _SOFT_ESCAPE.sub(lambda m: "\n" if m.group(1) == "n" else "\\", text)
+
+
+_LOG_HEADER = re.compile(r"^\d{4}\-\d{2}\-\d{2} \d{2}\:\d{2}:\d{2} ([A-Z]+) \:\: (.+?) \:\: (.*)$")
+_LOG_TIMESTAMP = re.compile(r"^(?:AA )?(\d{4}-\d{2}-\d{2} \d{2}:\d{2}:\d{2}) ")
+
+
+def _entry_timestamp(line: str) -> str | None:
+    match = _LOG_TIMESTAMP.match(line)
+    return match.group(1) if match else None
+
+
+def _log_header_match(line: str):
+    candidate = line.removeprefix("AA ")
+    return _LOG_HEADER.match(candidate)
+
+
+def _entries_at_or_after(lines, since):
+    """Keep newest-first entries whose header timestamp is at or after since."""
+    kept = []
+    entry = []
+
+    def flush():
+        if not entry:
+            return
+        stamp = _entry_timestamp(entry[0])
+        if stamp and stamp >= since:
+            kept.extend(entry)
+
+    for line in lines:
+        if _log_header_match(line):
+            flush()
+            entry = [line]
+        else:
+            entry.append(line)
+    flush()
+    return kept
+
+
+def log_data(min_level, log_filter, log_search, max_lines, since=None):
     if log_filter not in LOG_FILTERS:
         log_filter = "<NONE>"
 
@@ -260,29 +548,48 @@ def log_data(min_level, log_filter, log_search, max_lines):
     if os.path.isfile(Wrapper.instance.log_file):
         log_files.append(Wrapper.instance.log_file)
 
-        for i in range(1, int(settings.LOG_NR)):
-            name = f"{Wrapper.instance.log_file}.{i}"
+        # Match RotatingFileHandler backupCount (1..LOG_NR) using sickchill.N.log names.
+        # Fall back to legacy sickchill.log.N until those rotate away.
+        for i in range(1, int(settings.LOG_NR) + 1):
+            name = rotated_log_path(Wrapper.instance.log_file, i)
             if not os.path.isfile(name):
-                break
+                legacy = f"{Wrapper.instance.log_file}.{i}"
+                if not os.path.isfile(legacy):
+                    break
+                name = legacy
             log_files.append(name)
     else:
         return final_data
 
-    data = []
-    for _log_file in log_files:
-        if len(data) < max_lines:
-            with open(_log_file) as f:
-                data += [line.strip() + "\n" for line in reversed(f.readlines()) if line.strip()]
-        else:
-            break
-
     found_lines = 0
-    for x in data:
-        match = re.match(regex, x)
+    # A line without a timestamp header (traceback, multi-line message) belongs to the entry
+    # above it. Lines are newest-first, so those lines arrive before their header: collect them,
+    # then keep or drop the whole entry together and show it in file order.
+    continuation = []
+    stop = False
+    for _log_file in log_files:
+        # Stop opening backups once the matching-line window is full, or once a since
+        # cutoff has already passed the newest remaining entries.
+        if stop or found_lines >= max_lines:
+            break
+        with open(_log_file) as f:
+            # rstrip, not strip: lines inside an entry keep their indentation for display.
+            lines = [line.rstrip() + "\n" for line in reversed(f.readlines()) if line.strip()]
 
-        if match:
+        for x in lines:
+            match = _LOG_HEADER.match(x)
+            if not match:
+                continuation.append(x)
+                continue
+
+            entry = [x, *reversed(continuation)]
+            continuation = []
             level = match.group(1)
             log_name = match.group(2)
+
+            if since and x[:19] < since:
+                stop = True
+                break
 
             if not settings.DEBUG and level == "DEBUG":
                 continue
@@ -290,21 +597,31 @@ def log_data(min_level, log_filter, log_search, max_lines):
             if not settings.DBDEBUG and level == "DB":
                 continue
 
-            if level not in LOGGING_LEVELS:
-                final_data.append("AA " + x)
-                found_lines += 1
-            elif log_search and log_search.lower() in x.lower():
-                final_data.append(x)
-                found_lines += 1
-            elif not log_search and LOGGING_LEVELS[level] >= int(min_level) and (log_filter == "<NONE>" or log_name.startswith(log_filter)):
-                final_data.append(x)
-                found_lines += 1
-        else:
-            final_data.append("AA " + x)
-            found_lines += 1
+            if level == "DB":
+                # Decode before searching, so search sees the same text the page shows.
+                entry[0] = expand_soft_lines(x)
 
-        if found_lines >= max_lines:
-            break
+            if level not in LOGGING_LEVELS:
+                entry[0] = "AA " + x
+            elif not (
+                (log_search and log_search.lower() in "".join(entry).lower())
+                or (not log_search and LOGGING_LEVELS[level] >= int(min_level) and (log_filter == "<NONE>" or log_name.startswith(log_filter)))
+            ):
+                continue
+
+            final_data.extend(entry)
+            found_lines += len(entry)
+
+            if found_lines >= max_lines:
+                stop = True
+                break
+
+    if not stop:
+        # Lines above the first header of the oldest file read have no entry to belong to.
+        final_data.extend("AA " + x for x in reversed(continuation))
+
+    if since:
+        final_data = _entries_at_or_after(final_data, since)
 
     return final_data
 

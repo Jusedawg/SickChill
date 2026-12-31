@@ -2,11 +2,13 @@ import datetime
 import glob
 import os
 import re
+import tempfile
 import time
 
-from sickchill import logger, settings
+from sickchill import db, logger, settings
+from sickchill.helper import helpers, ui
 from sickchill.helper.exceptions import UpdaterException
-from sickchill.oldbeard import db, helpers, ui
+from sickchill.helper.network_timezones import sc_timezone
 from sickchill.update_manager.pip import PipUpdateManager
 
 
@@ -28,19 +30,17 @@ class UpdateManager(object):
     def run(self, force=False):
         self.amActive = True
 
-        if self.updater:
-            if self.check_for_new_version(force):
-                if settings.AUTO_UPDATE:
-                    logger.info("New update found for SickChill, starting auto-updater ...")
-                    ui.notifications.message(_("New update found for SickChill, starting auto-updater"))
-                    if self.run_backup_if_safe():
-                        if settings.versionCheckScheduler.action.update():
-                            logger.info("Update was successful!")
-                            ui.notifications.message(_("Update was successful"))
-                            settings.events.put(settings.events.SystemEvent.RESTART)
-                        else:
-                            logger.info("Update failed!")
-                            ui.notifications.message(_("Update failed!"))
+        if self.updater and self.check_for_new_version(force) and settings.AUTO_UPDATE:
+            logger.info("New update found for SickChill, starting auto-updater ...")
+            ui.notifications.message(_("New update found for SickChill, starting auto-updater"))
+            if self.run_backup_if_safe():
+                if settings.versionCheckScheduler.action.update():
+                    logger.info("Update was successful!")
+                    ui.notifications.message(_("Update was successful"))
+                    settings.events.put(settings.events.SystemEvent.RESTART)
+                else:
+                    logger.info("Update failed!")
+                    ui.notifications.message(_("Update failed!"))
 
         self.check_for_new_news()
 
@@ -97,22 +97,29 @@ class UpdateManager(object):
     def backup_to_dir(backup_dir=None):
         if not backup_dir:
             return False
-        source = [
-            os.path.join(settings.DATA_DIR, "sickchill.db"),
-            settings.CONFIG_FILE,
-            os.path.join(settings.DATA_DIR, "failed.db"),
-            os.path.join(settings.DATA_DIR, "cache.db"),
-        ]
         target = os.path.join(backup_dir, "sickchill-" + time.strftime("%Y%m%d%H%M%S") + ".zip")
-
+        image_files = []
         for path, dirs, files in os.walk(settings.CACHE_DIR):
             for dirname in dirs:
                 if path == settings.CACHE_DIR and dirname not in ["images"]:
                     dirs.remove(dirname)
             for filename in files:
-                source.append(os.path.join(path, filename))
+                image_files.append(os.path.join(path, filename))
 
-        return helpers.backup_config_zip(source, target, settings.DATA_DIR)
+        try:
+            with tempfile.TemporaryDirectory() as snapshot_dir:
+                source = []
+                for name in ("sickchill.db", "failed.db", "cache.db"):
+                    snapshot_path = os.path.join(snapshot_dir, name)
+                    db.backup_sqlite_database(os.path.join(settings.DATA_DIR, name), snapshot_path)
+                    source.append((snapshot_path, name))
+                source.append((settings.CONFIG_FILE, os.path.relpath(settings.CONFIG_FILE, settings.DATA_DIR)))
+                for path in image_files:
+                    source.append((path, os.path.relpath(path, settings.DATA_DIR)))
+                return helpers.backup_config_zip(source, target, settings.DATA_DIR)
+        except Exception as error:
+            logger.warning("Database backup snapshot failed: %s", error)
+            return False
 
     def safe_to_update(self):
         def db_safe():
@@ -167,13 +174,13 @@ class UpdateManager(object):
             self.need_update()
             newest_version = self.get_newest_version()
             response = helpers.getURL(
-                f"https://raw.githubusercontent.com/{settings.GIT_ORG}/{settings.GIT_REPO}/{newest_version}/sickchill/oldbeard/databases/main.py",
+                f"https://raw.githubusercontent.com/{settings.GIT_ORG}/{settings.GIT_REPO}/{newest_version}/sickchill/databases/main.py",
                 session=self.session,
                 returns="text",
             )
             if not response:
                 response = helpers.getURL(
-                    f"https://raw.githubusercontent.com/{settings.GIT_ORG}/{settings.GIT_REPO}/master/sickchill/oldbeard/databases/main.py",
+                    f"https://raw.githubusercontent.com/{settings.GIT_ORG}/{settings.GIT_REPO}/master/sickchill/databases/main.py",
                     session=self.session,
                     returns="text",
                 )
@@ -243,19 +250,19 @@ class UpdateManager(object):
             return ""
 
         try:
-            last_read = datetime.datetime.strptime(settings.NEWS_LAST_READ, "%Y-%m-%d")
+            last_read = datetime.datetime.strptime(settings.NEWS_LAST_READ, "%Y-%m-%d").replace(tzinfo=sc_timezone)
         except Exception:
             last_read = 0
 
         settings.NEWS_UNREAD = 0
         found_news = False
-        for match in re.finditer(r"^####\s*(\d{4}-\d{2}-\d{2})\s*####", news, re.M):
+        for match in re.finditer(r"^####\s*(\d{4}-\d{2}-\d{2})\s*####", news, re.MULTILINE):
             if not found_news:
                 found_news = True
                 settings.NEWS_LATEST = match.group(1)
 
             try:
-                if datetime.datetime.strptime(match.group(1), "%Y-%m-%d") > last_read:
+                if datetime.datetime.strptime(match.group(1), "%Y-%m-%d").replace(tzinfo=sc_timezone) > last_read:
                     settings.NEWS_UNREAD += 1
             except Exception:
                 pass

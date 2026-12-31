@@ -1,15 +1,14 @@
 import os
 
-from tornado.web import addslash
-
 import sickchill.start
 from sickchill import logger, settings
-from sickchill.helper import try_int
+from sickchill.common import Quality
+from sickchill.helper import config, filters, helpers, try_int, ui
 from sickchill.init_helpers import setup_gettext
-from sickchill.oldbeard import config, filters, helpers, ui
-from sickchill.oldbeard.common import Quality
+from sickchill.providers.metadata.fanart_api import register_posted_fanart_client_key, update_fanart_client_key
 from sickchill.views.common import PageTemplate
 from sickchill.views.config.index import Config
+from sickchill.views.http import addslash
 from sickchill.views.routes import Route
 
 
@@ -17,7 +16,7 @@ from sickchill.views.routes import Route
 class ConfigGeneral(Config):
     @addslash
     def index(self):
-        t = PageTemplate(rh=self, filename="config_general.mako")
+        t = PageTemplate(rh=self, filename="config_general.html")
 
         return t.render(
             title=_("Config - General"), header=_("General Configuration"), topmenu="config", submenu=self.ConfigMenu(), controller="config", action="index"
@@ -47,11 +46,15 @@ class ConfigGeneral(Config):
         settings.ANIME_DEFAULT = config.checkbox_to_value(self.get_body_argument("anime", settings.ANIME_DEFAULT))
         settings.SCENE_DEFAULT = config.checkbox_to_value(self.get_body_argument("scene", settings.SCENE_DEFAULT))
 
+        self.log_configuration_save("Add Show Defaults")
         sickchill.start.save_config()
 
         ui.notifications.message(_("Saved Defaults"), _('Your "add show" defaults have been set to your current selections.'))
 
     def saveGeneral(self):
+        # Before log_size and the other fields. A parse error logs the raw POST body.
+        register_posted_fanart_client_key(self.get_body_argument("fanart_client_key", default="") or "")
+
         gui_language = self.get_body_argument("gui_language", default=None)
         encryption_version = self.get_body_argument("encryption_version", default=None)
         indexer_default = self.get_body_argument("indexer_default", default=None)
@@ -105,6 +108,9 @@ class ConfigGeneral(Config):
         settings.NO_RESTART = config.checkbox_to_value(self.get_body_argument("no_restart", default=None))
         settings.DEBUG = config.checkbox_to_value(self.get_body_argument("debug", default=None))
         settings.DBDEBUG = config.checkbox_to_value(self.get_body_argument("dbdebug", default=None))
+        settings.DB_ENABLE_WAL = config.checkbox_to_value(self.get_body_argument("db_enable_wal", default=None))
+        cache_mb = try_int(self.get_body_argument("db_cache_size", default="8"), 8)
+        settings.DB_CACHE_SIZE = abs(cache_mb) if cache_mb else 8
         logger.restart()
 
         settings.NOTIFY_ON_LOGGED_ERROR = config.checkbox_to_value(self.get_body_argument("notify_on_logged_error", default=None))
@@ -134,6 +140,61 @@ class ConfigGeneral(Config):
         if indexer_timeout:
             settings.INDEXER_TIMEOUT = try_int(self.get_body_argument("indexer_timeout", default=None))
 
+        # TheTVDB personal credentials:
+        #   - non-blank field → that key (override)
+        #   - blank / cleared → built-in project key (also persisted to config.ini on save)
+        raw_tvdb_key = (self.get_body_argument("tvdb_v4_apikey", default="") or "").strip()
+        raw_tvdb_pin = (filters.unhide(settings.TVDB_V4_PIN or "", self.get_body_argument("tvdb_v4_pin", default="") or "") or "").strip()
+        builtin_key = settings.TVDB_V4_APIKEY_BUILTIN
+        new_tvdb_key = raw_tvdb_key if raw_tvdb_key else builtin_key
+        new_tvdb_pin = raw_tvdb_pin or None
+        tvdb_changed = new_tvdb_key != (settings.TVDB_V4_APIKEY or "") or (new_tvdb_pin or "") != (settings.TVDB_V4_PIN or "")
+        settings.TVDB_V4_APIKEY = new_tvdb_key
+        settings.TVDB_V4_PIN = new_tvdb_pin
+        logger.register_censored(("General", "tvdb_v4_apikey"), settings.TVDB_V4_APIKEY)
+        logger.register_censored(("General", "tvdb_v4_pin"), settings.TVDB_V4_PIN)
+        if tvdb_changed:
+            # Force next TVDB call to rebuild client/token with new credentials
+            try:
+                for indexer in getattr(sickchill.indexer, "indexers", {}).values():
+                    if hasattr(indexer, "_client"):
+                        indexer._client = None
+                    if hasattr(indexer, "clear_episode_cache"):
+                        indexer.clear_episode_cache()
+            except Exception as error:
+                logger.debug(f"Could not reset TVDB client after credential change: {error}")
+
+        update_fanart_client_key(self.get_body_argument("fanart_client_key", default="") or "")
+
+        # Trakt account credentials (Indexer / Data) — notify toggles stay on Notifications
+        # Trakt VIP API app required; known-revoked stock Client IDs are rejected.
+        new_api_key = (self.get_body_argument("trakt_api_key", default="") or "").strip()
+        new_api_secret = (filters.unhide(settings.TRAKT_API_SECRET or "", self.get_body_argument("trakt_api_secret", default="") or "") or "").strip()
+        new_username = (self.get_body_argument("trakt_username", default="") or "").strip()
+        if new_api_key in getattr(settings, "TRAKT_REVOKED_CLIENT_IDS", ()):
+            ui.notifications.error(
+                _("Invalid Trakt Client ID"), _("That Client ID is a revoked built-in key. Create a Trakt VIP API app and use its Client ID.")
+            )
+            new_api_key = ""
+        key_changed = False
+        if new_api_key != (settings.TRAKT_API_KEY or ""):
+            settings.TRAKT_API_KEY = new_api_key
+            key_changed = True
+        if new_api_secret and new_api_secret != (settings.TRAKT_API_SECRET or ""):
+            settings.TRAKT_API_SECRET = new_api_secret
+            key_changed = True
+        # Allow clearing secret when Client ID was cleared
+        if not new_api_key and (settings.TRAKT_API_SECRET or ""):
+            settings.TRAKT_API_SECRET = ""
+            key_changed = True
+        settings.TRAKT_USERNAME = new_username or None
+        if key_changed:
+            settings.TRAKT_ACCESS_TOKEN = None
+            settings.TRAKT_REFRESH_TOKEN = None
+        from sickchill.clients.trakt_api.trakt import refresh_trakt_pin_url
+
+        refresh_trakt_pin_url()
+
         if time_preset:
             settings.TIME_PRESET_W_SECONDS = time_preset
             settings.TIME_PRESET = time_preset.replace(":%S", "")
@@ -160,10 +221,22 @@ class ConfigGeneral(Config):
         settings.CUSTOM_CSS = config.checkbox_to_value(self.get_body_argument("custom_css", default=None))
         config.change_custom_css(self.get_body_argument("custom_css_path", default=None))
 
-        settings.ENDED_SHOWS_UPDATE_INTERVAL = int(self.get_body_argument("ended_shows_update_interval", default=None))
+        # Use explicit string defaults — int(None) / empty values must not silently become 0.
+        # Clamp to -1..365 (-1 = never / sentinel for both settings).
+        def _clamp_day_setting(raw, default):
+            value = try_int(raw, default)
+            if value < -1:
+                return -1
+            if value > 365:
+                return 365
+            return value
+
+        settings.ENDED_SHOWS_UPDATE_INTERVAL = _clamp_day_setting(self.get_body_argument("ended_shows_update_interval", default="14"), 14)
+        settings.SHOW_DISK_REFRESH_DAYS = _clamp_day_setting(self.get_body_argument("show_disk_refresh_days", default="7"), 7)
 
         settings.DEFAULT_PAGE = self.get_body_argument("default_page", default=None)
 
+        self.log_configuration_save("General")
         sickchill.start.save_config()
 
         if results:
@@ -173,4 +246,4 @@ class ConfigGeneral(Config):
         else:
             ui.notifications.message(_("Configuration Saved"), os.path.join(settings.CONFIG_FILE))
 
-        return self.redirect("/config/general/")
+        return self.config_save_response("/config/general/")

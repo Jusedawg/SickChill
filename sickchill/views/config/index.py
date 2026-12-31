@@ -1,9 +1,10 @@
+import json
 import os
 
-from tornado.web import addslash
-
-from sickchill.init_helpers import get_current_version
+from sickchill import logger
+from sickchill.init_helpers import get_current_version, get_git_revision
 from sickchill.views.common import PageTemplate
+from sickchill.views.http import addslash
 from sickchill.views.index import WebRoot
 from sickchill.views.routes import Route
 
@@ -25,9 +26,23 @@ class Config(WebRoot):
 
         return menu
 
+    @staticmethod
+    def log_configuration_save(page: str) -> None:
+        """Emit a single debug line identifying which config page is being saved."""
+        logger.debug(f"Saving configuration: {page}")
+
+    def config_save_response(self, redirect_path: str):
+        """Return JSON for AJAX config saves so the page can stay put; otherwise redirect."""
+        requested_with = self.request.headers.get("X-Requested-With", "")
+        if requested_with.lower() == "xmlhttprequest":
+            self.set_header("Content-Type", "application/json")
+            self.set_header("Cache-Control", "max-age=0,no-cache,no-store")
+            return json.dumps({"result": "success"})
+        return self.redirect(redirect_path)
+
     @addslash
     def index(self):
-        t = PageTemplate(rh=self, filename="config.mako")
+        t = PageTemplate(rh=self, filename="config.html")
         try:
             import getpass
 
@@ -42,13 +57,7 @@ class Config(WebRoot):
         except Exception:
             sc_locale = "Unknown", "Unknown"
 
-        try:
-            import ssl
-
-            ssl_version = ssl.OPENSSL_VERSION
-        except Exception:
-            ssl_version = "Unknown"
-
+        sc_branch, sc_revision = get_git_revision()
         return t.render(
             submenu=self.ConfigMenu(),
             title=_("SickChill Configuration"),
@@ -56,6 +65,7 @@ class Config(WebRoot):
             topmenu="config",
             sc_user=sc_user,
             sc_locale=sc_locale,
-            ssl_version=ssl_version,
             sc_version=get_current_version(),
+            sc_branch=sc_branch,
+            sc_revision=sc_revision,
         )

@@ -26,11 +26,10 @@ import pytest
 from configobj import ConfigObj
 
 import sickchill.logger
-import sickchill.oldbeard.tvcache
+import sickchill.search.tvcache
 import sickchill.start
-from sickchill import settings
-from sickchill.oldbeard import db, providers
-from sickchill.oldbeard.databases import cache, failed, main
+from sickchill import db, providers, settings
+from sickchill.databases import cache, failed, main
 from sickchill.show.indexers import ShowIndexer
 from sickchill.tv import TVEpisode, TVShow
 
@@ -124,20 +123,21 @@ def _dummy_save_config():
     return True
 
 
-# this overrides the SickChill save_config which gets called during a db upgrade
-# this might be considered a hack
+# Intentional: stub save_config during tests so DB upgrades do not write a real config.
 sickchill.start.save_config = _dummy_save_config
 
 
-def _fake_specify_ep(self, season, episode):
+def _fake_specify_ep(self, season, episode, allow_indexer=True, db_row=None):
     """
     Override contact to TVDB indexer.
 
     :param self: ...not used
     :param season: Season to search for  ...not used
     :param episode: Episode to search for  ...not used
+    :param allow_indexer: unused (matches TVEpisode.specify_episode signature)
+    :param db_row: unused preloaded tv_episodes row
     """
-    _ = self, season, episode  # throw away unused variables
+    _ = self, season, episode, allow_indexer, db_row  # throw away unused variables
 
 
 # the real one tries to contact TVDB just stop it from getting more info on the ep
@@ -240,8 +240,8 @@ class TestCacheDBConnection(TestDBConnection, object):
 
 
 # this will override the normal db connection
-sickchill.oldbeard.db.DBConnection = TestDBConnection
-sickchill.oldbeard.tvcache.CacheDBConnection = TestCacheDBConnection
+sickchill.db.DBConnection = TestDBConnection
+sickchill.search.tvcache.CacheDBConnection = TestCacheDBConnection
 
 
 # =================
@@ -269,7 +269,7 @@ def teardown_test_db():
     """
     Tear down the test database.
     """
-    from sickchill.oldbeard.db import db_cons
+    from sickchill.db import db_cons
 
     for connection in db_cons:
         db_cons[connection].commit()

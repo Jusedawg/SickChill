@@ -1,13 +1,14 @@
-from datetime import date, timedelta
+from datetime import timedelta
 from operator import itemgetter
+from typing import ClassVar
 
 from sickchill import settings
-from sickchill.helper.common import dateFormat, timeFormat
+from sickchill.common import UNAIRED, WANTED, Quality
+from sickchill.db import DBConnection
+from sickchill.helper.common import dateFormat, timeFormat, try_int
+from sickchill.helper.network_timezones import parse_date_time, sc_today
 from sickchill.helper.quality import get_quality_string
-from sickchill.oldbeard.common import Quality, UNAIRED, WANTED
-from sickchill.oldbeard.db import DBConnection
-from sickchill.oldbeard.network_timezones import parse_date_time
-from sickchill.oldbeard.scdatetime import scdatetime
+from sickchill.helper.scdatetime import scdatetime
 
 SNATCHED = Quality.SNATCHED + Quality.SNATCHED_PROPER + Quality.SNATCHED_BEST  # type = list
 
@@ -21,10 +22,11 @@ class ComingEpisodes(object):
     Later:    later than next week
     """
 
-    categories = ["snatched", "missed", "today", "soon", "later"]
-    sorts = {
-        "date": itemgetter("snatchedsort", "localtime", "episode"),
-        "network": itemgetter("network", "localtime", "episode"),
+    categories: ClassVar[list] = ["snatched", "missed", "today", "soon", "later"]
+    sorts: ClassVar[dict] = {
+        # When air times match, order by show name then episode number.
+        "date": itemgetter("snatchedsort", "localtime", "show_name", "episode"),
+        "network": itemgetter("network", "localtime", "show_name", "episode"),
         "show": itemgetter("show_name", "localtime", "episode"),
     }
 
@@ -44,9 +46,9 @@ class ComingEpisodes(object):
         categories = ComingEpisodes._get_categories(categories)
         sort = ComingEpisodes._get_sort(sort)
 
-        today = date.today().toordinal()
-        recently = (date.today() - timedelta(days=settings.COMING_EPS_MISSED_RANGE)).toordinal()
-        next_week = (date.today() + timedelta(days=7)).toordinal()
+        today = sc_today().toordinal()
+        recently = (sc_today() - timedelta(days=settings.COMING_EPS_MISSED_RANGE)).toordinal()
+        next_week = (sc_today() + timedelta(days=7)).toordinal()
 
         db = DBConnection(row_type="dict")
         fields_to_select = ", ".join(
@@ -75,33 +77,40 @@ class ComingEpisodes(object):
 
         status_list = [WANTED, UNAIRED] + SNATCHED
 
-        sql_l = []
+        next_airdates = {}
+        for row in db.select(
+            "SELECT showid, MIN(airdate) AS airdate FROM tv_episodes WHERE airdate >= ? AND status IN (?, ?) GROUP BY showid",
+            [today, UNAIRED, WANTED],
+        ):
+            next_airdates[row["showid"]] = row["airdate"]
+
+        show_uppers = {}
+        global_upper = next_week
         for show_obj in settings.show_list:
-            next_air_date = show_obj.next_episode()
-            sql_l.append(
-                [
-                    "SELECT DISTINCT {0} ".format(fields_to_select) + "FROM tv_episodes e, tv_shows s "
-                    "WHERE showid = ? "
-                    "AND airdate <= ? "
-                    "AND airdate >= ? "
-                    "AND s.indexer_id = e.showid "
-                    "AND e.status IN (" + ",".join(["?"] * len(status_list)) + ")",
-                    [show_obj.indexerid, next_air_date or today, recently] + status_list,
-                ]
-            )
+            next_air_date = next_airdates.get(show_obj.indexerid, "")
+            show_obj.next_airdate = next_air_date
+            # Upper bound must cover at least the "soon" window (through next_week).
+            upper = max(try_int(next_air_date) or today, next_week)
+            show_uppers[show_obj.indexerid] = upper
+            global_upper = max(global_upper, upper)
 
         results = []
-        for sql_i in sql_l:
-            if results:
-                results += db.select(*sql_i)
-            else:
-                results = db.select(*sql_i)
+        if settings.show_list:
+            results = db.select(
+                "SELECT DISTINCT {0} ".format(fields_to_select) + "FROM tv_episodes e "
+                "JOIN tv_shows s ON s.indexer_id = e.showid "
+                "WHERE airdate <= ? "
+                "AND airdate >= ? "
+                "AND e.status IN (" + ",".join(["?"] * len(status_list)) + ")",
+                [global_upper, recently] + status_list,
+            )
+            results = [item for item in results if item["showid"] in show_uppers and try_int(item["airdate"]) <= show_uppers[item["showid"]]]
 
         for index, item in enumerate(results):
             results[index]["localtime"] = scdatetime.convert_to_setting(parse_date_time(item["airdate"], item["airs"], item["network"]))
-            results[index]["snatchedsort"] = int(results[index]["epstatus"] not in SNATCHED)
-            if results[index]["custom_name"]:
-                results[index]["show_name"] = results[index]["custom_name"]
+            results[index]["snatchedsort"] = int(item["epstatus"] not in SNATCHED)
+            if item["custom_name"]:
+                results[index]["show_name"] = item["custom_name"]
 
         results.sort(key=ComingEpisodes.sorts[sort])
 

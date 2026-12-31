@@ -1,6 +1,5 @@
 #!/usr/bin/env python3
 
-import datetime
 import mimetypes
 import os
 import platform
@@ -17,39 +16,32 @@ from pathlib import Path
 from typing import List, Union
 
 import sickchill.start
-
-try:
-    from frontend.app import FlaskServer
-except (ModuleNotFoundError, ImportError):
-    FlaskServer = None
-
 from sickchill import logger, settings
+from sickchill.common import UNAIRED, WANTED
 from sickchill.helper.common import choose_data_dir
-from sickchill.init_helpers import check_installed, get_current_version, remove_pid_file, setup_gettext
+from sickchill.helper.network_timezones import sc_now, sc_today
+from sickchill.init_helpers import check_installed, format_git_revision, get_current_version, remove_pid_file, setup_gettext
 from sickchill.movies import MovieList
-from sickchill.oldbeard.name_parser.parser import NameParser, ParseResult
+from sickchill.process.name_parser.parser import NameParser, ParseResult
 
 setup_gettext()
 
 mimetypes.add_type("text/css", ".css")
-# noinspection SpellCheckingInspection
 mimetypes.add_type("application/sfont", ".otf")
-# noinspection SpellCheckingInspection
 mimetypes.add_type("application/sfont", ".ttf")
 mimetypes.add_type("application/javascript", ".js")
 mimetypes.add_type("application/font-woff", ".woff")
 
 from configobj import ConfigObj
 
+from sickchill import db
+from sickchill.helper import network_timezones
 from sickchill.helper.argument_parser import SickChillArgumentParser
-from sickchill.oldbeard import db, name_cache, network_timezones
-from sickchill.oldbeard.event_queue import Events
+from sickchill.helper.event_queue import Events
+from sickchill.show import name_cache
 from sickchill.tv import TVShow
 from sickchill.update_manager import PipUpdateManager, UpdateManager
 from sickchill.views.server_settings import SCWebServer
-
-# http://bugs.python.org/issue7980#msg221094
-THROWAWAY = datetime.datetime.strptime("20110101", "%Y%m%d")
 
 signal.signal(signal.SIGINT, sickchill.start.sig_handler)
 signal.signal(signal.SIGTERM, sickchill.start.sig_handler)
@@ -68,8 +60,6 @@ class SickChill:
         self.run_as_daemon = False
 
         # web server constants
-        self.flask_server = None
-
         self.web_server = None
         self.forced_port = None
         self.no_launch = False
@@ -81,15 +71,14 @@ class SickChill:
     @staticmethod
     def clear_cache():
         """
-        Remove the Mako cache directory
+        Remove the old template cache directory.
         """
-        # noinspection PyBroadException
         try:
             cache_folder = os.path.join(settings.CACHE_DIR, "mako")
             if os.path.isdir(cache_folder):
                 shutil.rmtree(cache_folder)
         except Exception:
-            logger.warning("Unable to remove the cache/mako directory!")
+            logger.warning("Unable to remove the old template cache directory!")
 
     def start(self):
         """
@@ -164,9 +153,21 @@ class SickChill:
         restore_dir = os.path.join(settings.DATA_DIR, "restore")
         if os.path.exists(restore_dir):
             self.log(f"Found restore directory {restore_dir}, restoring your backup!")
+            self.stop_database_connections()
             success = self.restore_db(restore_dir, settings.DATA_DIR)
             status = ("FAILED", "SUCCESSFUL")[success]
             self.log(f"Restore: restoring DB and config.ini {status}!", not success)
+            if not success:
+                failed_restore = restore_dir + "-failed-" + sc_now().strftime("%Y%m%d_%H%M%S")
+                try:
+                    shutil.move(restore_dir, failed_restore)
+                    self.log(f"Restore: moved failed restore directory to {failed_restore}", 1)
+                except Exception as error:
+                    self.log(f"Restore: unable to move failed restore directory {restore_dir}: {error}", 1)
+                    sys.stderr.write(f"Restore: unable to move failed restore directory {restore_dir}: {error}\n")
+                self.log("Restore failed. Clear the database if needed, extract the backup ZIP again, and restart.", 1)
+                sys.stderr.write("Restore failed. Clear the database if needed, extract the backup ZIP again, and restart.\n")
+                raise SystemExit("Restore failed")
 
         upgrade_dir = Path(settings.DATA_DIR) / "force-install"
         if upgrade_dir.is_dir():
@@ -193,7 +194,7 @@ class SickChill:
                     self.log(f"Cannot process this upgrade directory, you have files that don't belong in {upgrade_dir}. Continuing with startup", 1)
                     sys.exit(1)  # Ok -> 0 , Error -> 1
 
-        # Load the config and publish it to the oldbeard package
+        # Load the config
         if not os.path.isfile(settings.CONFIG_FILE):
             self.log(f"Unable to find {settings.CONFIG_FILE}, all settings will be default!")
 
@@ -210,7 +211,12 @@ class SickChill:
         # Build from the DB to start with
         self.load_shows_from_db()
 
-        logger.info("Starting SickChill [{version}] using '{config}'".format(version=get_current_version(), config=settings.CONFIG_FILE))
+        _rev = format_git_revision()
+        _ver = get_current_version()
+        if _rev:
+            logger.info(f"Starting SickChill [{_ver} {_rev}] using '{settings.CONFIG_FILE}'")
+        else:
+            logger.info(f"Starting SickChill [{_ver}] using '{settings.CONFIG_FILE}'")
 
         self.clear_cache()
 
@@ -233,24 +239,6 @@ class SickChill:
         self.web_server = SCWebServer(web_options)
         self.web_server.start()
 
-        if args.flask and FlaskServer:
-            # start the flask frontend
-            if args.flask_port:
-                port = args.flask_port
-            else:
-                port = int(self.start_port) + 1
-
-            if args.flask_host:
-                web_host = args.flask_host
-            else:
-                if settings.WEB_HOST and settings.WEB_HOST != "0.0.0.0":
-                    web_host = settings.WEB_HOST
-                else:
-                    web_host = ("0.0.0.0", "")[settings.WEB_IPV6]
-
-            self.flask_server = FlaskServer(web_host, port)
-            self.flask_server.start()
-
         # Fire up all our threads
         sickchill.start.start()
 
@@ -259,9 +247,6 @@ class SickChill:
 
         # Pre-populate network timezones, it isn't thread safe
         network_timezones.update_network_dict()
-
-        # Check for metadata indexer updates for shows (sets the next aired ep!)
-        # oldbeard.showUpdateScheduler.forceRun()
 
         # Launch browser
         if settings.LAUNCH_BROWSER and not self.no_launch:
@@ -279,7 +264,15 @@ class SickChill:
         logger.debug("Loading initial show list")
 
         main_db_con = db.DBConnection()
-        sql_results = main_db_con.select("SELECT indexer, indexer_id, location FROM tv_shows;")
+        sql_results = main_db_con.select("SELECT * FROM tv_shows;")
+        imdb_rows = {int(row["indexer_id"]): row for row in main_db_con.select("SELECT * FROM imdb_info")}
+        next_airdates = {
+            int(row["showid"]): row["airdate"]
+            for row in main_db_con.select(
+                "SELECT showid, MIN(airdate) AS airdate FROM tv_episodes WHERE airdate >= ? AND status IN (?, ?) GROUP BY showid",
+                [sc_today().toordinal(), UNAIRED, WANTED],
+            )
+        }
 
         settings.show_list = []
         for sql_show in sql_results:
@@ -287,8 +280,14 @@ class SickChill:
                 break
 
             try:
-                cur_show = TVShow(sql_show["indexer"], sql_show["indexer_id"])
-                cur_show.next_episode()
+                indexer_id = int(sql_show["indexer_id"])
+                cur_show = TVShow(
+                    sql_show["indexer"],
+                    indexer_id,
+                    db_row=sql_show,
+                    imdb_row=imdb_rows.get(indexer_id),
+                    next_airdate=next_airdates.get(indexer_id, ""),
+                )
                 settings.show_list.append(cur_show)
             except Exception as error:
                 logger.exception("There was an error creating the show in {}: Error {}".format(sql_show["location"], error))
@@ -300,6 +299,56 @@ class SickChill:
         settings.show_list = sorted(settings.show_list, key=attrgetter("sort_name"))
 
     @staticmethod
+    def stop_database_connections():
+        """Close cached SQLite handles so restore can replace the database files."""
+        db.close_all_database_connections()
+
+    @staticmethod
+    def _put_back_retired_files(moved):
+        databases = []
+        sidecars = []
+        for item in moved:
+            if str(item[1]).endswith(("-wal", "-shm")):
+                sidecars.append(item)
+            else:
+                databases.append(item)
+
+        # Restore the database before its WAL/SHM sidecars.
+        first_error = None
+        for retired, original in databases + sidecars:
+            try:
+                # A failed install can leave incomplete bytes at the live path.
+                if os.path.isfile(retired) and os.path.isfile(original):
+                    os.remove(original)
+                if os.path.isfile(retired) and not os.path.isfile(original):
+                    shutil.move(retired, original)
+            except Exception as error:
+                if first_error is None:
+                    first_error = error
+        if first_error is not None:
+            raise first_error
+
+    @staticmethod
+    def _retire_database_file(dst_file, bak_file):
+        """Move a database and its WAL sidecars aside before a restored file is installed."""
+        moved = []
+        try:
+            # Sidecars move first so a failed sidecar retirement leaves the live database in place.
+            for suffix in ("-wal", "-shm"):
+                sidecar = dst_file + suffix
+                if os.path.isfile(sidecar):
+                    retired = bak_file + suffix
+                    shutil.move(sidecar, retired)
+                    moved.append((retired, sidecar))
+            if os.path.isfile(dst_file):
+                shutil.move(dst_file, bak_file)
+                moved.append((bak_file, dst_file))
+        except Exception:
+            SickChill._put_back_retired_files(moved)
+            raise
+        return moved
+
+    @staticmethod
     def restore_db(src_dir, dst_dir):
         """
         Restore the Database from a backup
@@ -308,30 +357,58 @@ class SickChill:
         :param dst_dir: Directory to restore to
         :return:
         """
-        # noinspection PyBroadException
+        installed = []
+        current_file = None
         try:
             files_list = ["sickbeard.db", "sickchill.db", "config.ini", "failed.db", "cache.db"]
             for filename in files_list:
+                current_file = filename
                 src_file = os.path.join(src_dir, filename)
                 dst_file = os.path.join(dst_dir, filename)
-                bak_file = os.path.join(dst_dir, "{}.bak-{}".format(filename, datetime.datetime.now().strftime("%Y%m%d_%H%M%S")))
+                bak_file = os.path.join(dst_dir, "{}.bak-{}".format(filename, sc_now().strftime("%Y%m%d_%H%M%S")))
                 sickchill_db = os.path.join(dst_dir, "sickchill.db")
                 sickbeard_db = os.path.join(src_dir, "sickbeard.db")
                 if os.path.isfile(src_file):
                     if src_file == sickbeard_db:
                         dst_file = sickchill_db
 
-                    if os.path.isfile(dst_file):
-                        shutil.move(dst_file, bak_file)
+                    moved = SickChill._retire_database_file(dst_file, bak_file)
+                    installed.append((moved, dst_file))
                     shutil.move(src_file, dst_file)
 
+            current_file = "sickbeard.db"
             sickbeard_db = os.path.join(dst_dir, "sickbeard.db")
             sickchill_db = os.path.join(dst_dir, "sickchill.db")
             if os.path.isfile(sickbeard_db) and not os.path.isfile(sickchill_db):
                 shutil.move(sickbeard_db, sickchill_db)
 
             return True
-        except Exception:
+        except Exception as error:
+            restore_message = f"Restore: failed while restoring {current_file or 'backup files'} from {src_dir}: {error}"
+            sys.stderr.write(restore_message + "\n")
+            sys.stderr.write(traceback.format_exc())
+            try:
+                logger.error(restore_message)
+                logger.error(traceback.format_exc())
+            except Exception:
+                # Restore runs before sickchill.start.initialize() sets up logging; the same message and traceback were already written to stderr.
+                pass
+            for moved, dst_file in reversed(installed):
+                try:
+                    if os.path.isfile(dst_file):
+                        os.remove(dst_file)
+                    SickChill._put_back_retired_files(moved)
+                except Exception as rollback_error:
+                    rollback_message = f"Restore: rollback failed for {dst_file}: {rollback_error}"
+                    sys.stderr.write(rollback_message + "\n")
+                    sys.stderr.write(traceback.format_exc())
+                    try:
+                        logger.error(rollback_message)
+                        logger.error(traceback.format_exc())
+                    except Exception:
+                        # Restore runs before sickchill.start.initialize() sets up logging; the same message and traceback were already written to stderr.
+                        pass
+            sys.stderr.write("Restore: original files were put back where possible.\n")
             return False
 
     def shutdown(self, event):
@@ -346,10 +423,9 @@ class SickChill:
 
             # shutdown web server
             if self.web_server:
-                logger.info("Shutting down Tornado")
+                logger.info("Shutting down web server")
                 self.web_server.shutdown()
 
-                # noinspection PyBroadException
                 try:
                     self.web_server.join(10)
                 except Exception:
@@ -360,22 +436,24 @@ class SickChill:
             # if run as daemon delete the pid file
             remove_pid_file()
 
-            if event == sickchill.oldbeard.event_queue.Events.SystemEvent.RESTART:
+            web_alive = bool(self.web_server and self.web_server.is_alive())
+            if event == sickchill.helper.event_queue.Events.SystemEvent.RESTART:
                 popen_list = [sys.executable, settings.MY_FULLNAME]
                 if popen_list and not settings.NO_RESTART:
-                    popen_list += settings.MY_ARGS
-                    # noinspection SpellCheckingInspection
-                    if "--nolaunch" not in popen_list:
-                        # noinspection SpellCheckingInspection
-                        popen_list += ["--nolaunch"]
-                    logger.info("Restarting SickChill with {options}".format(options=popen_list))
-                    # shutdown the logger to make sure it's released the logfile BEFORE it restarts SC.
-                    logger.shutdown()
-                    subprocess.Popen(popen_list, cwd=os.getcwd(), universal_newlines=True)
+                    if web_alive:
+                        logger.warning("Web server did not stop; not spawning a new process. Start SickChill again manually.")
+                    else:
+                        popen_list += settings.MY_ARGS
+                        if "--nolaunch" not in popen_list:
+                            popen_list += ["--nolaunch"]
+                        logger.info("Restarting SickChill with {options}".format(options=popen_list))
+                        # shutdown the logger to make sure it's released the logfile BEFORE it restarts SC.
+                        logger.shutdown()
+                        subprocess.Popen(popen_list, cwd=os.getcwd(), start_new_session=True)
 
         # Make sure the logger has stopped, just in case
         logger.shutdown()
-        os._exit(0)  # noqa
+        os._exit(0)
 
     def force_update(self):
         """

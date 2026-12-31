@@ -6,7 +6,8 @@ if TYPE_CHECKING:
     from sickchill.tv import TVEpisode, TVShow
 
 from sickchill import logger
-from sickchill.oldbeard import helpers
+from sickchill.common import uses_absolute_numbering
+from sickchill.helper import helpers
 from sickchill.providers.metadata import generic
 
 
@@ -131,7 +132,7 @@ class TIVOMetadata(generic.GenericMetadata):
         Returns: A string representing the episode's name and season/ep numbers
         """
 
-        if episode_object.show.anime and not episode_object.show.scene:
+        if uses_absolute_numbering(episode_object.show) and not episode_object.show.scene:
             return episode_object.naming_pattern("%AB - %EN")
         elif episode_object.show.air_by_date:
             return episode_object.naming_pattern("%AD - %EN")
@@ -179,7 +180,6 @@ class TIVOMetadata(generic.GenericMetadata):
                 data.append(f"title : {indexer_show.seriesName}")
                 data.append(f"seriesTitle : {indexer_show.seriesName}")
 
-            # noinspection PyProtectedMember
             data.append(f"episodeTitle : {self.episode_pretty_title(curEpToWrite)}")
 
             # This should be entered for episodic shows and omitted for movies. The standard tivo format is to enter

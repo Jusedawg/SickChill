@@ -6,8 +6,9 @@ from babelfish import Country
 
 import sickchill
 from sickchill import logger
+from sickchill.helper import helpers
 from sickchill.helper.common import dateFormat
-from sickchill.oldbeard import helpers
+from sickchill.helper.network_timezones import sc_timezone
 from sickchill.providers.metadata import generic
 
 
@@ -101,7 +102,9 @@ class KODIMetadata(generic.GenericMetadata):
 
         if getattr(indexer_show, "firstAired", None):
             try:
-                year_text = str(datetime.datetime.strptime(indexer_show.firstAired, dateFormat).year)
+                year_text = str(
+                    datetime.datetime.strptime(indexer_show.firstAired, dateFormat).replace(tzinfo=sc_timezone).year
+                )  # satisfy the naive-datetime lint rule
                 if year_text:
                     year = ElementTree.SubElement(tvshow_element, "year")
                     year.text = year_text
@@ -129,11 +132,12 @@ class KODIMetadata(generic.GenericMetadata):
                 genre_element = ElementTree.SubElement(tvshow_element, "genre")
                 genre_element.text = genre
 
-        if show_obj.imdb_info.get("country_codes"):
-            for country in self._split_info(show_obj.imdb_info["country_codes"]):
+        country_codes = getattr(indexer_show, "countryCode", "") or (show_obj.imdb_info or {}).get("country_codes") or ""
+        if country_codes:
+            for country in self._split_info(country_codes):
                 try:
                     country_name = Country(country.upper()).name.title()
-                except Exception:
+                except Exception:  # noqa: S112
                     continue
 
                 country_element = ElementTree.SubElement(tvshow_element, "country")
@@ -195,8 +199,7 @@ class KODIMetadata(generic.GenericMetadata):
             indexer_episode = current_episode.idxr.episode(current_episode)
             if not indexer_episode:
                 logger.info(
-                    "Metadata writer is unable to find episode {0:d}x{1:d} of {2} on {3}..."
-                    "has it been removed? Should I delete from db?".format(
+                    "Metadata writer is unable to find episode {0:d}x{1:d} of {2} on {3}...has it been removed? Should I delete from db?".format(
                         current_episode.season, current_episode.episode, current_episode.show.name, episode_object.idxr.name
                     )
                 )
@@ -249,7 +252,7 @@ class KODIMetadata(generic.GenericMetadata):
 
             if current_episode.season and getattr(indexer_show, "runtime", None):
                 runtime_element = ElementTree.SubElement(episode_element, "runtime")
-                runtime_element.text = indexer_show.runtime
+                runtime_element.text = str(indexer_show.runtime)
 
             if indexer_episode.get("airedSeason"):
                 displayseason_element = ElementTree.SubElement(episode_element, "displayseason")

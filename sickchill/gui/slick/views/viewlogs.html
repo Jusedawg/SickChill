@@ -1,0 +1,111 @@
+{#%%
+eyJtb2R1bGUiOiAiXG5mcm9tIHNpY2tjaGlsbCBpbXBvcnQgc2V0dGluZ3NcbmZyb20gc2lja2NoaWxsLmxvZ2dlciBpbXBvcnQgTE9HR0lOR19MRVZFTFMsIExPR19GSUxURVJTXG4iLCAiZGVmcyI6IFtdfQ==
+%%#}
+{% extends "layouts/main.html" %}
+
+{% block content %}{{ ensure("viewlogs.html") }}
+<div class="row">
+    <div class="col-lg-10 col-md-9 col-sm-12 col-xs-12 pull-right">
+        <div class="pull-right">
+            <a
+                id="log_update_toggle"
+                class="btn"
+                data-state="active"
+                href=""
+                title="{{ out("viewlogs.html", "_('Pause updating the log on this page.')", [], False) }}"
+            >
+                <i class="fa fa-pause"></i>
+                <span>{{ out("viewlogs.html", "_('Pause')", [], False) }}</span>
+            </a>
+            &nbsp;
+            <label>
+                <span>{{ out("viewlogs.html", "_('Level')", [], False) }}:</span>
+                <select
+                    id="min_level"
+                    class="form-control form-control-inline input-sm"
+                    name="min_level"
+                    title="Minimum log level"
+                >
+                    {{ exec_py("viewlogs.html", "\nlevels = sorted(LOGGING_LEVELS, key=LOGGING_LEVELS.get)\nif not settings.DEBUG:\n    levels.remove('DEBUG')\nif not settings.DBDEBUG:\n    levels.remove('DB')\n") }}
+                    {% for level in py("viewlogs.html", "levels") %}{{ push_frame() }}{{ loop_bind(loop, level=level) }}
+                    <option
+                        class="text-capitalize"
+                        value="{{ out("viewlogs.html", "LOGGING_LEVELS[level]", [], False) }}"
+                        {{ out("viewlogs.html", "selected(min_level == LOGGING_LEVELS[level])", [], False) }}
+                    >{{ out("viewlogs.html", "level", [], False) }}</option>
+                    {{ pop_frame() }}{% endfor %}
+                </select>
+                &nbsp;
+            </label>
+            <label>
+                <span>{{ out("viewlogs.html", "_('Filter')", [], False) }}:</span>
+                <select
+                    id="log_filter"
+                    class="form-control form-control-inline input-sm"
+                    name="log_filter"
+                    title="filter"
+                >
+                    {% for _log_filter in py("viewlogs.html", "sorted(LOG_FILTERS)") %}{{ push_frame() }}{{ loop_bind(loop, _log_filter=_log_filter) }}
+                    <option value="{{ out("viewlogs.html", "_log_filter", [], False) }}" {{ out("viewlogs.html", "selected(log_filter == _log_filter)", [], False) }}>{{ out("viewlogs.html", "html.unescape(str(LOG_FILTERS[_log_filter]))", [], False) }}</option>
+                    {{ pop_frame() }}{% endfor %}
+                </select>
+            </label>
+            <label>
+                <span>{{ out("viewlogs.html", "_('Search')", [], False) }}:</span>
+                <input
+                    id="log_search"
+                    type="text"
+                    class="form-control form-control-inline input-sm"
+                    autocapitalize="off"
+                    name="log_search"
+                    placeholder="clear to reset"
+                    value="{{ out("viewlogs.html", "log_search", [], False) }}"
+                >
+            </label>
+            <label>
+                <span>{{ out("viewlogs.html", "_('Lines')", [], False) }}:</span>
+                <select
+                    id="max_lines"
+                    class="form-control form-control-inline input-sm"
+                    name="max_lines"
+                    title="{{ out("viewlogs.html", "_('Lines')", [], False) }}"
+                >
+                    <option value="100" {{ out("viewlogs.html", "selected(max_lines == 100)", [], False) }}>100</option>
+                    <option value="250" {{ out("viewlogs.html", "selected(max_lines == 250)", [], False) }}>250</option>
+                    <option value="500" {{ out("viewlogs.html", "selected(max_lines == 500)", [], False) }}>500</option>
+                    <option value="1000" {{ out("viewlogs.html", "selected(max_lines == 1000)", [], False) }}>1000</option>
+                    <option value="2000" {{ out("viewlogs.html", "selected(max_lines == 2000)", [], False) }}>2000</option>
+                </select>
+            </label>
+            <label>
+                <span>{{ out("viewlogs.html", "_('Wrap')", [], False) }}:</span>
+                <select
+                    id="log_wrap"
+                    class="form-control form-control-inline input-sm"
+                    name="log_wrap"
+                    title="{{ out("viewlogs.html", "_('Wrap long lines')", [], False) }}"
+                >
+                    <option selected value="wrap">{{ out("viewlogs.html", "_('Wrap')", [], False) }}</option>
+                    <option value="nowrap">{{ out("viewlogs.html", "_('No wrap')", [], False) }}</option>
+                </select>
+            </label>
+        </div>
+    </div>
+    <div class="col-lg-2 col-md-3 col-sm-12 col-xs-12">
+        {% if py("viewlogs.html", "not header is UNDEFINED") %}
+        <h1 class="header">{{ out("viewlogs.html", "header", [], False) }}</h1>
+        {% else %}
+        <h1 class="title">{{ out("viewlogs.html", "title", [], False) }}</h1>
+        {% endif %}
+    </div>
+</div>
+<div class="row">
+    <div class="col-md-12 align-left">
+            <div id="log_data">
+                {% for log_line in py("viewlogs.html", "log_lines") %}{{ push_frame() }}{{ loop_bind(loop, log_line=log_line) }}
+                <div class="log-line">{{ out("viewlogs.html", "log_line", [], False) }}</div>
+                {{ pop_frame() }}{% endfor %}
+            </div>
+    </div>
+</div>
+{% endblock %}
